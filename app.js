@@ -1,0 +1,1024 @@
+(function () {
+  "use strict";
+
+  const BOARD = "寿司ちゃんねる";
+  const PAGE = 50;
+  const THREAD_COLS = "id,title,description,rules,max_res,res_count,is_pinned,is_locked,is_archived,next_thread_id,created_at,last_post_at";
+  const POST_COLS = "id,no,author_id,body,created_at,deleted_at";
+
+  const $main = document.getElementById("main");
+  const $header = document.getElementById("site-header");
+  const $dock = document.getElementById("dock");
+  const $status = document.getElementById("status");
+
+  let db = null;
+  let me = null;               // 自分の参加者情報
+  let members = new Map();     // id → 参加者
+  let view = null;             // 表示中の画面 { refresh, onPost, destroy }
+  let routeToken = 0;
+  let channelOk = false;
+
+  // ---------- 小道具 ----------
+
+  function h(tag, props, ...children) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "on") for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+      else if (k in e && typeof v !== "string") e[k] = v;
+      else e.setAttribute(k, v === true ? "" : v);
+    }
+    e.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+    return e;
+  }
+  const button = (label, onclick, props) => h("button", { type: "button", ...props, on: { click: onclick } }, label);
+
+  // Lucide（ISCライセンス）のアイコン。必ず文字と一緒に使う
+  const ICONS = {
+    pin: ["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"],
+    lock: ["M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z", "M7 11V7a5 5 0 0 1 10 0v4"],
+  };
+  function icon(name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const s = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", class: "icon" })) s.setAttribute(k, v);
+    for (const d of ICONS[name]) { const p = document.createElementNS(ns, "path"); p.setAttribute("d", d); s.append(p); }
+    return s;
+  }
+
+  // 日時は端末の設定に関係なく、必ず日本時間で表示する
+  const DATE = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  function fmt(iso) {
+    const p = Object.fromEntries(DATE.formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+    return `${p.year}/${p.month}/${p.day}(${p.weekday}) ${p.hour}:${p.minute}`;
+  }
+  const time = (iso) => h("time", { datetime: iso }, fmt(iso));
+
+  let statusTimer = 0;
+  function say(text, isError) {
+    clearTimeout(statusTimer);
+    $status.textContent = text;
+    $status.className = isError ? "show error" : "show";
+    statusTimer = setTimeout(() => { $status.className = ""; $status.textContent = ""; }, isError ? 8000 : 4000);
+  }
+
+  function explain(error) {
+    const m = (error && error.message) || String(error);
+    if (/[ぁ-んァ-ヶ一-龠]/.test(m)) return m;
+    if (/fetch|network|load failed|timeout|abort|timed out/i.test(m)) return "通信できませんでした。電波の状態を確認して、もう一度お試しください。";
+    if (/jwt|token|session/i.test(m)) return "ログインの有効期限が切れました。もう一度ログインしてください。";
+    if (/row-level security|permission denied/i.test(m)) return "この操作をする権限がありません。";
+    return "うまくいきませんでした。もう一度お試しください。（" + m + "）";
+  }
+
+  async function run(query) {
+    const { data, error } = await query;
+    if (error) throw error;
+    return data;
+  }
+
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch { /* 保存できなくても続ける */ } },
+    del(k) { try { localStorage.removeItem(k); } catch { /* 同上 */ } },
+    // 会話や下書きに関わるものを端末から消す（表示設定だけ残す）
+    wipe() {
+      try {
+        for (const k of Object.keys(localStorage)) if (k.startsWith("sc-") && k !== "sc-theme") localStorage.removeItem(k);
+      } catch { /* 同上 */ }
+    },
+  };
+
+  async function copy(text, done) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const t = h("textarea", { class: "offscreen", readonly: true });
+      t.value = text; document.body.append(t); t.select();
+      const ok = document.execCommand("copy"); t.remove();
+      if (!ok) { say("コピーできませんでした。文字を選択してコピーしてください。", true); return; }
+    }
+    say(done);
+  }
+
+  const nameOf = (id) => (members.get(id) || {}).name || "不明";
+  function author(id) {
+    const m = members.get(id);
+    const span = h("span", { class: "name" }, m ? m.name : "不明");
+    if (m) span.style.setProperty("--c", m.color);
+    return [m && m.icon ? h("span", { class: "face", "aria-hidden": "true" }, m.icon) : null, span];
+  }
+
+  const url = (params) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") q.set(k, v);
+    const s = q.toString();
+    return s ? "?" + s : "./";
+  };
+  const resUrl = (t, no) => url({ t, r: no });
+
+  // ---------- 表示設定 ----------
+
+  function applyTheme() {
+    const t = store.get("sc-theme");
+    if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    else delete document.documentElement.dataset.theme;
+    const [light, dark] = document.querySelectorAll('meta[name="theme-color"]');
+    light.content = t === "dark" ? "#191A18" : "#F7F7F5";
+    dark.content = t === "light" ? "#F7F7F5" : "#191A18";
+  }
+
+  // ---------- 画面の切り替え ----------
+
+  function go(href, replace) {
+    const target = new URL(href, location.href);
+    if (!replace) history.replaceState({ y: scrollY }, "");
+    history[replace ? "replaceState" : "pushState"]({}, "", target.pathname + target.search);
+    route();
+  }
+
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest("a[href]");
+    if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || a.target || a.hasAttribute("download")) return;
+    const to = new URL(a.href);
+    if (to.origin !== location.origin || to.pathname !== new URL("./", location.href).pathname) return;
+    e.preventDefault();
+    const res = Number(to.searchParams.get("r"));
+    if (res && view && view.threadId === Number(to.searchParams.get("t"))) {
+      const from = a.closest("article");
+      view.jump(res, from && a.classList.contains("anchor") ? Number(from.dataset.no) : 0);
+    } else go(a.href);
+  });
+  window.addEventListener("popstate", (e) => route((e.state && e.state.y) || 0));
+  // 「戻る」でログアウト前の画面が復元されるのを防ぐ
+  window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
+
+  function show(title, ...nodes) {
+    document.title = title ? `${title} | ${BOARD}` : BOARD;
+    $main.replaceChildren(...nodes.flat().filter(Boolean));
+  }
+  function setDock(node) {
+    $dock.replaceChildren(...(node ? [node] : []));
+  }
+
+  function drawHeader() {
+    if (!me) { $header.replaceChildren(h("span", { class: "brand" }, BOARD)); return; }
+    $header.replaceChildren(h("div", { class: "bar" },
+      h("a", { class: "brand", href: "./" }, BOARD),
+      h("p", { class: "whoami" }, h("span", { class: "whoami-label" }, "ログイン中 "), ...author(me.id)),
+      h("nav", { "aria-label": "メニュー" },
+        me.role === "admin" ? h("a", { href: "?view=admin" }, "管理") : null,
+        h("a", { href: "?view=settings" }, "設定"))));
+  }
+
+  async function route(y) {
+    const token = ++routeToken;
+    if (view && view.destroy) view.destroy();
+    view = null;
+    setDock(null);
+    const q = new URLSearchParams(location.search);
+    const t = Number(q.get("t")) || 0;
+    const v = q.get("view") || "";
+    const alive = () => token === routeToken;
+    show("", h("p", { class: "loading" }, "読み込み中"));
+    try {
+      if (!me) return loginView();
+      if (t && v === "text") await textView(t, q, alive);
+      else if (t && v === "search") await searchView(t, q, alive);
+      else if (t && v === "edit") await editView(t, 0, alive);
+      else if (t) await threadView(t, Number(q.get("r")) || 0, alive);
+      else if (v === "new") await editView(0, Number(q.get("from")) || 0, alive);
+      else if (v === "admin") await adminView(alive);
+      else if (v === "settings") settingsView();
+      else await listView(v === "archive", alive);
+      if (alive() && typeof y === "number") scrollTo(0, y);
+      else if (alive() && !(t && !v)) scrollTo(0, 0);
+    } catch (error) {
+      if (!alive()) return;
+      show("エラー", h("div", { class: "notice", role: "alert" },
+        h("p", {}, explain(error)),
+        button("もう一度読み込む", () => route())));
+    }
+  }
+
+  const notFound = (text) => show("見つかりません", h("div", { class: "notice" }, h("p", {}, text), h("a", { href: "./" }, "スレッド一覧へ")));
+  const adminOnly = () => me.role === "admin" || (show("権限がありません", h("div", { class: "notice" }, h("p", {}, "このページは管理者だけが使えます。"), h("a", { href: "./" }, "スレッド一覧へ"))), false);
+
+  // ---------- ログイン ----------
+
+  function loginView(message) {
+    const err = h("p", { class: "form-error", role: "alert" }, message || "");
+    const email = h("input", { id: "email", type: "email", autocomplete: "username", inputmode: "email", autocapitalize: "off", required: true });
+    const pass = h("input", { id: "password", type: "password", autocomplete: "current-password", required: true });
+    const submit = h("button", { type: "submit", class: "primary" }, "ログイン");
+    drawHeader();
+    show("ログイン", h("form", {
+      class: "sheet login", novalidate: true,
+      on: {
+        submit: async (e) => {
+          e.preventDefault();
+          if (submit.disabled) return;
+          err.textContent = "";
+          if (!email.value.trim() || !pass.value) { err.textContent = "メールアドレスとパスワードを入力してください。"; return; }
+          submit.disabled = true; submit.textContent = "確認中";
+          const { error } = await db.auth.signInWithPassword({ email: email.value.trim(), password: pass.value });
+          if (!error) {
+            pass.value = "";
+            try { await enter(); return; } catch (e2) { err.textContent = explain(e2); }
+          } else {
+            err.textContent = /invalid|credentials/i.test(error.message) ? "メールアドレスまたはパスワードが違います。" : explain(error);
+          }
+          submit.disabled = false; submit.textContent = "ログイン";
+        },
+      },
+    },
+    h("h1", {}, "ログイン"),
+    h("p", { class: "sub" }, "登録された参加者だけが利用できます。"),
+    h("label", { for: "email" }, "メールアドレス"), email,
+    h("label", { for: "password" }, "パスワード"), pass,
+    err, submit));
+  }
+
+  async function loadMembers() {
+    const { data: { session } } = await db.auth.getSession();
+    if (!session) { me = null; members = new Map(); return false; }
+    const rows = await run(db.from("sc_members").select("id,user_id,name,icon,color,kind,role,is_active,created_at").order("created_at"));
+    members = new Map(rows.map((m) => [m.id, m]));
+    me = rows.find((m) => m.user_id === session.user.id && m.is_active) || null;
+    return true;
+  }
+
+  async function enter() {
+    const signedIn = await loadMembers();
+    if (signedIn && !me) {
+      await signOut();
+      loginView("このアカウントは、この掲示板を利用できません。");
+      return;
+    }
+    drawHeader();
+    if (me) connect();
+    await route();
+  }
+
+  async function signOut() {
+    if (db.getChannels().length) await db.removeAllChannels().catch(() => {});
+    channelOk = false;
+    // この端末のログインだけを終える
+    try { await db.auth.signOut({ scope: "local" }); } catch { /* 通信できなくても端末側は消す */ }
+    store.wipe();
+    me = null; members = new Map();
+    if (view && view.destroy) view.destroy();
+    view = null;
+    setDock(null);
+    $main.replaceChildren();
+    drawHeader();
+  }
+
+  // ---------- リアルタイム ----------
+
+  async function connect() {
+    // 掃除は非同期でソケットごと閉じるため、終わるのを待ってからつなぐ
+    if (db.getChannels().length) await db.removeAllChannels();
+    if (!me) return;
+    db.channel("sushi")
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "sc_posts" }, (p) => view && view.onPost && view.onPost(p.new))
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "sc_posts" }, (p) => view && view.onPost && view.onPost(p.new))
+      .on("postgres_changes", { event: "*", schema: "public", table: "sc_threads" }, () => view && view.onThread && view.onThread())
+      .subscribe((s) => {
+        const was = channelOk;
+        channelOk = s === "SUBSCRIBED";
+        if (channelOk && !was) refresh();
+      });
+  }
+
+  // 接続が切れていた間の取りこぼしを拾う
+  async function refresh() {
+    if (!me || !view || !view.refresh || document.visibilityState !== "visible") return;
+    try { await view.refresh(); } catch { /* 次の機会に取り直す */ }
+  }
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("online", refresh);
+  setInterval(() => { if (!channelOk) refresh(); }, 15000);
+  setInterval(refresh, 120000);
+
+  // 閲覧中にアカウントが停止されたら、画面から会話を消す
+  async function checkAccess() {
+    await loadMembers();
+    if (me) return true;
+    await signOut();
+    loginView("このアカウントは、この掲示板を利用できません。");
+    return false;
+  }
+
+  // ---------- スレッド一覧 ----------
+
+  const SORTS = {
+    updated: ["更新が新しい順", (a, b) => b.last_post_at.localeCompare(a.last_post_at)],
+    created: ["作成が新しい順", (a, b) => b.created_at.localeCompare(a.created_at)],
+    oldest: ["作成が古い順", (a, b) => a.created_at.localeCompare(b.created_at)],
+    count: ["レスが多い順", (a, b) => b.res_count - a.res_count],
+    unread: ["未読が多い順", (a, b) => b.unread_count - a.unread_count],
+  };
+
+  async function listView(archived, alive) {
+    const list = h("ul", { class: "threads" });
+    const empty = h("p", { class: "notice", hidden: true }, archived ? "過去ログはまだありません。" : "スレッドはまだありません。");
+    let sort = store.get("sc-sort");
+    if (!SORTS[sort]) sort = "updated";
+    let rows = [];
+
+    const draw = () => {
+      const sorted = [...rows].sort((a, b) => (b.is_pinned - a.is_pinned) || SORTS[sort][1](a, b) || b.id - a.id);
+      list.replaceChildren(...sorted.map((t) => h("li", {},
+        h("a", { class: "thread-title", href: url({ t: t.id }) }, t.title),
+        h("p", { class: "thread-meta" },
+          t.unread_count ? h("strong", { class: "unread" }, `未読${t.unread_count}`) : null,
+          h("span", {}, `${t.res_count}レス`),
+          t.is_pinned ? h("span", { class: "flag" }, icon("pin"), "ピン留め") : null,
+          t.is_locked ? h("span", { class: "flag" }, icon("lock"), "ロック中") : null,
+          t.res_count >= t.max_res ? h("span", {}, "上限到達") : null),
+        h("p", { class: "thread-last" },
+          t.last_post_by ? h("span", { class: "by" }, h("span", { class: "vh" }, "最新："), ...author(t.last_post_by)) : h("span", {}, "書き込みなし"),
+          time(t.last_post_at)))));
+      empty.hidden = rows.length > 0;
+    };
+    const load = async () => { rows = await run(db.rpc("sc_list_threads", { p_archived: archived })); };
+    await load();
+    if (!alive()) return;
+    draw();
+
+    const select = h("select", { id: "sort", on: { change: () => { sort = select.value; store.set("sc-sort", sort); draw(); } } },
+      Object.entries(SORTS).map(([k, [label]]) => h("option", { value: k, selected: k === sort }, label)));
+    show(archived ? "過去ログ" : "",
+      h("div", { class: "page-head" },
+        h("h1", {}, archived ? "過去ログ" : "スレッド一覧"),
+        h("div", { class: "tools" },
+          h("label", { for: "sort", class: "vh" }, "並べ替え"), select,
+          archived ? h("a", { href: "./" }, "一覧へ戻る") : h("a", { href: "?view=archive" }, "過去ログ"),
+          me.role === "admin" && !archived ? h("a", { href: "?view=new" }, "スレッド作成") : null)),
+      list, empty);
+
+    let timer = 0;
+    const later = () => { clearTimeout(timer); timer = setTimeout(refresh, 300); };
+    view = {
+      onThread: later,
+      async refresh() {
+        await load();
+        if (!alive()) return;
+        if (!rows.length && !(await checkAccess())) return;
+        draw();
+      },
+      destroy() { clearTimeout(timer); },
+    };
+  }
+
+  // ---------- スレッド ----------
+
+  const getThread = (id) => run(db.from("sc_threads").select(THREAD_COLS).eq("id", id).maybeSingle());
+
+  function threadState(t) {
+    if (t.is_archived) return "このスレッドは過去ログです。書き込みはできません。";
+    if (t.is_locked) return "このスレッドはロックされています。書き込みはできません。";
+    if (t.res_count >= t.max_res) return `${t.max_res}レスに達したため、書き込みを終了しました。`;
+    return "";
+  }
+
+  async function threadView(id, wanted, alive) {
+    const mine = () => db.from("sc_posts").select("no").eq("thread_id", id).eq("author_id", me.id).is("deleted_at", null).order("no", { ascending: false }).limit(1).maybeSingle();
+    let [thread, read, own] = await Promise.all([
+      getThread(id),
+      run(db.from("sc_reads").select("last_read_no").eq("thread_id", id).maybeSingle()),
+      run(mine()),
+    ]);
+    if (!alive()) return;
+    if (!thread) return notFound("このスレッドはありません。");
+
+    const lastRead = read ? read.last_read_no : 0;
+    let marked = lastRead;
+    let ownNo = own ? own.no : 0;
+    const first = await run(db.from("sc_posts").select("no").eq("thread_id", id).gt("no", lastRead).neq("author_id", me.id).is("deleted_at", null).order("no").limit(1).maybeSingle());
+    const firstUnread = first ? first.no : 0;
+
+    const posts = new Map();
+    let lo = 1, hi = 0;               // 表示中の範囲（番号は欠番なし）
+    let pendingNew = 0;
+
+    const $posts = h("section", { class: "posts", "aria-label": "レス一覧" });
+    const $older = button("前のレスを読み込む", () => more(-1), { class: "more" });
+    const $newer = button("次のレスを読み込む", () => more(1), { class: "more" });
+    const $meta = h("p", { class: "sub thread-info" });
+    const $empty = h("p", { class: "notice" }, "まだレスはありません。");
+
+    const range = (a, b) => run(db.from("sc_posts").select(POST_COLS).eq("thread_id", id).gte("no", a).lte("no", b).order("no"));
+
+    function postNode(p) {
+      const no = p.no;
+      const isMine = p.author_id === me.id;
+      const body = h("div", { class: "body" });
+      if (p.deleted_at) body.append(h("p", { class: "deleted" }, "このレスは削除されました"));
+      else body.append(SushiMarkdown.render(p.body, { hrefFor: (n) => resUrl(id, n) }));
+      return h("article", { id: "r" + no, "data-no": String(no), "aria-label": `レス${no} ${nameOf(p.author_id)}`, class: isMine ? "post mine" : "post" },
+        h("header", {},
+          h("a", { class: "no", href: resUrl(id, no), "aria-label": `レス${no}へのリンク` }, String(no)),
+          h("span", { class: "author" }, ...author(p.author_id)),
+          isMine ? h("span", { class: "you" }, "自分") : null,
+          time(p.created_at)),
+        body,
+        p.deleted_at ? null : h("footer", {},
+          writable() ? button("返信", () => composer.insert(`>>${no}\n`), { "aria-label": `レス${no}に返信` }) : null,
+          writable() ? button("引用", () => composer.insert(quote(p, body)), { "aria-label": `レス${no}を引用` }) : null,
+          button("コピー", () => copy(p.body, `レス${no}をコピーしました`), { "aria-label": `レス${no}をコピー` }),
+          me.role === "admin" ? button("削除", () => removePost(p), { "aria-label": `レス${no}を削除`, class: "danger" }) : null));
+    }
+
+    function quote(p, body) {
+      const sel = getSelection();
+      const part = sel && !sel.isCollapsed && body.contains(sel.anchorNode) && body.contains(sel.focusNode) ? sel.toString() : p.body;
+      return `>>${p.no}\n` + part.trim().split("\n").map((l) => "> " + l).join("\n") + "\n";
+    }
+
+    async function removePost(p) {
+      if (!confirm(`レス${p.no}（${nameOf(p.author_id)}）を削除します。本文は元に戻せません。`)) return;
+      try { await run(db.rpc("sc_delete_post", { p_post_id: p.id })); view.onPost({ ...p, thread_id: id, body: "", deleted_at: new Date().toISOString() }); say(`レス${p.no}を削除しました`); }
+      catch (e) { say(explain(e), true); }
+    }
+
+    function drawMeta() {
+      const after = ownNo ? thread.res_count - ownNo : 0;
+      $meta.replaceChildren(
+        h("span", {}, `${thread.res_count}レス（上限${thread.max_res}）`),
+        thread.is_pinned ? h("span", { class: "flag" }, icon("pin"), "ピン留め") : null || "",
+        thread.is_locked ? h("span", { class: "flag" }, icon("lock"), "ロック中") : null || "",
+        ownNo ? h("span", { id: "own-info" }, "自分の最終レス ", h("a", { class: "anchor", href: resUrl(id, ownNo) }, `>>${ownNo}`), `（その後${after}件）`) : h("span", { id: "own-info" }, "自分のレスはまだありません"));
+      $older.hidden = lo <= 1;
+      $newer.hidden = hi >= thread.res_count;
+      $empty.hidden = thread.res_count > 0;
+    }
+
+    function add(rows) {
+      for (const p of rows) {
+        const old = document.getElementById("r" + p.no);
+        const node = postNode(p);
+        posts.set(p.no, p);
+        if (old) { old.replaceWith(node); continue; }
+        let next = null;
+        for (const e of $posts.children) if (Number(e.dataset.no) > p.no) { next = e; break; }
+        $posts.insertBefore(node, next);
+      }
+      const line = $posts.querySelector(".unread-line");
+      const target = firstUnread && $posts.querySelector("#r" + firstUnread);
+      if (line) line.remove();
+      if (target) target.before(h("p", { class: "unread-line", id: "unread" }, "ここから未読"));
+    }
+
+    async function openWindow(a, b) {
+      a = Math.max(1, a); b = Math.min(thread.res_count, b);
+      const rows = b >= a ? await range(a, b) : [];
+      if (!alive()) return;
+      $posts.replaceChildren(); posts.clear();
+      lo = a; hi = rows.length ? rows[rows.length - 1].no : a - 1;
+      add(rows); drawMeta(); markRead(true);
+    }
+
+    async function more(dir) {
+      const btn = dir < 0 ? $older : $newer;
+      btn.disabled = true;
+      try {
+        if (dir < 0) {
+          const a = Math.max(1, lo - PAGE);
+          const rows = await range(a, lo - 1);
+          if (!alive()) return;
+          const anchorEl = $posts.firstElementChild, top = anchorEl ? anchorEl.getBoundingClientRect().top : 0;
+          add(rows); lo = a; drawMeta();
+          if (anchorEl && anchorEl.isConnected) scrollBy({ top: anchorEl.getBoundingClientRect().top - top, behavior: "instant" });
+        } else {
+          const rows = await range(hi + 1, hi + PAGE);
+          if (!alive()) return;
+          if (rows.length) hi = rows[rows.length - 1].no;
+          add(rows); drawMeta(); markRead(true);
+        }
+      } catch (e) { say(explain(e), true); }
+      btn.disabled = false;
+    }
+
+    const nearBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
+
+    // 画面に出したところまでを既読にする
+    function markRead(force) {
+      if (document.visibilityState !== "visible" || hi <= marked) return;
+      if (!force && !nearBottom()) return;
+      if (lo > marked + 1 && hi < thread.res_count) return;   // 未読を飛ばして途中を開いただけの場合
+      const no = hi;
+      marked = no;
+      db.rpc("sc_mark_read", { p_thread_id: id, p_no: no }).then(({ error }) => { if (error && marked === no) marked = lastRead; });
+    }
+
+    function focusRes(no) {
+      const e = document.getElementById("r" + no);
+      if (!e) return;
+      e.scrollIntoView({ block: "start", behavior: "instant" });
+      for (const x of $posts.querySelectorAll(".target")) x.classList.remove("target");
+      e.classList.add("target");
+      e.tabIndex = -1; e.focus({ preventScroll: true });
+    }
+
+    async function jump(no, from) {
+      if (no < 1 || no > thread.res_count) { say(`レス${no}はありません`, true); return; }
+      try {
+        if (no < lo || no > hi) await openWindow(no - 10, no + PAGE - 11);
+        if (!alive()) return;
+        history.replaceState({}, "", resUrl(id, no));
+        focusRes(no);
+        composer.back(from);
+      } catch (e) { say(explain(e), true); }
+    }
+
+    async function toLatest() {
+      try {
+        thread = (await getThread(id)) || thread;
+        if (hi < thread.res_count) {
+          if (thread.res_count - hi <= PAGE && hi >= lo) { const rows = await range(hi + 1, thread.res_count); if (rows.length) hi = rows[rows.length - 1].no; add(rows); }
+          else await openWindow(thread.res_count - PAGE + 1, thread.res_count);
+        }
+        if (!alive()) return;
+        pendingNew = 0; composer.news(0); drawMeta();
+        scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+        markRead(true);
+      } catch (e) { say(explain(e), true); }
+    }
+
+    // 新着の取り込み。通知の順番や抜けに左右されないよう、必ず番号の続きから取り直す
+    let busy = null, again = false;
+    function sync() {
+      if (busy) { again = true; return busy; }
+      busy = (async () => {
+        do {
+          again = false;
+          const latest = await getThread(id);
+          if (!alive()) return;
+          if (!latest) {
+            if (await checkAccess()) notFound("このスレッドは削除されました。");
+            return;
+          }
+          const wasWritable = threadState(thread);
+          const before = thread.res_count;
+          const atEnd = hi >= before;
+          thread = latest;
+          if (threadState(thread) !== wasWritable) composer.draw();
+          if (atEnd && thread.res_count > hi) {
+            const stick = nearBottom();
+            const rows = await range(hi + 1, Math.min(thread.res_count, hi + 200));
+            if (!alive()) return;
+            if (rows.length) hi = rows[rows.length - 1].no;
+            add(rows);
+            if (hi < thread.res_count) again = true;
+            const others = rows.filter((p) => p.author_id !== me.id).length;
+            if (rows.some((p) => p.author_id === me.id)) ownNo = Math.max(ownNo, ...rows.filter((p) => p.author_id === me.id).map((p) => p.no));
+            if (stick) { scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }); markRead(true); }
+            else if (others) { pendingNew += others; composer.news(pendingNew); }
+          } else if (!atEnd && thread.res_count > before) {
+            pendingNew += thread.res_count - before; composer.news(pendingNew);
+          }
+          drawMeta();
+        } while (again);
+      })().finally(() => { busy = null; });
+      return busy;
+    }
+
+    const writable = () => !threadState(thread);
+    const composer = makeComposer({
+      id, get thread() { return thread; },
+      unread: firstUnread, own: () => ownNo,
+      jump, toLatest,
+      async posted(p) {
+        ownNo = Math.max(ownNo, p.no);
+        await sync();
+        if (!alive()) return;
+        if (hi < p.no) await toLatest();
+        else { scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }); markRead(true); }
+        say(`投稿しました（レス${p.no}）`);
+      },
+    });
+
+    show(thread.title,
+      h("div", { class: "thread-head" },
+        h("p", { class: "crumb" }, h("a", { href: thread.is_archived ? "?view=archive" : "./" }, thread.is_archived ? "過去ログ" : "スレッド一覧")),
+        h("h1", {}, thread.title),
+        $meta,
+        thread.description ? h("p", { class: "description" }, thread.description) : null,
+        thread.rules ? h("details", { open: !ownNo }, h("summary", {}, "ルール"), h("p", { class: "description" }, thread.rules)) : null,
+        h("p", { class: "links" },
+          h("a", { href: url({ t: id, view: "text" }) }, "全文テキスト"),
+          h("a", { href: url({ t: id, view: "search" }) }, "スレッド内検索"),
+          me.role === "admin" ? h("a", { href: url({ t: id, view: "edit" }) }, "スレッド編集") : null)),
+      $older, $posts, $empty, $newer);
+    setDock(composer.node);
+
+    const onScroll = () => { if (nearBottom()) { if (pendingNew && hi >= thread.res_count) { pendingNew = 0; composer.news(0); } markRead(); } };
+    addEventListener("scroll", onScroll, { passive: true });
+
+    view = {
+      threadId: id, jump,
+      onPost(p) {
+        if (Number(p.thread_id) !== id) return;
+        if (posts.has(p.no)) { if (p.deleted_at && !posts.get(p.no).deleted_at) add([{ ...posts.get(p.no), body: "", deleted_at: p.deleted_at }]); }
+        else sync().catch(() => {});
+      },
+      onThread() { sync().catch(() => {}); },
+      async refresh() {
+        await sync();
+        if (!alive() || hi < lo) return;
+        const gone = await run(db.from("sc_posts").select("no,deleted_at").eq("thread_id", id).gte("no", lo).lte("no", hi).not("deleted_at", "is", null));
+        if (!alive()) return;
+        for (const g of gone) { const p = posts.get(g.no); if (p && !p.deleted_at) add([{ ...p, body: "", deleted_at: g.deleted_at }]); }
+        markRead();
+      },
+      destroy() { removeEventListener("scroll", onScroll); composer.destroy(); },
+    };
+
+    // 最初に開く位置：指定レス → 未読の先頭 → 最新
+    if (wanted >= 1 && wanted <= thread.res_count) {
+      await openWindow(wanted - 10, wanted + PAGE - 11);
+      if (alive()) focusRes(wanted);
+    } else if (firstUnread && lastRead) {
+      await openWindow(firstUnread - 5, firstUnread + PAGE - 6);
+      const line = alive() && document.getElementById("unread");
+      if (line) line.scrollIntoView({ block: "start", behavior: "instant" });
+    } else if (firstUnread) {
+      await openWindow(1, PAGE);
+      if (alive()) scrollTo(0, 0);
+    } else {
+      await openWindow(thread.res_count - PAGE + 1, thread.res_count);
+      if (alive()) scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+    }
+    if (wanted > thread.res_count) say(`レス${wanted}はまだありません`, true);
+  }
+
+  // ---------- 投稿欄 ----------
+
+  const newId = () => crypto.randomUUID ? crypto.randomUUID() : ([1e7] + -1e3 + -4e3 + -8e3 + -1e11).replace(/[018]/g, (c) => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+
+  function makeComposer(ctx) {
+    const key = `sc-draft-${me.id}-${ctx.id}`;
+    let draft = { body: "", cid: newId() };
+    try { const d = JSON.parse(store.get(key)); if (d && typeof d.body === "string" && d.cid) draft = d; } catch { /* 壊れた下書きは捨てる */ }
+    let sending = false;
+
+    const text = h("textarea", { id: "body", rows: "1", maxlength: "20000", "aria-label": `本文（${me.name}として投稿）`, placeholder: `${me.name}として書き込む`, enterkeyhint: "enter" });
+    text.value = draft.body;
+    const err = h("p", { class: "form-error", role: "alert" });
+    const submit = h("button", { type: "submit", class: "primary" }, "投稿する");
+    const expand = button("広げる", () => {
+      const on = form.classList.toggle("tall");
+      expand.textContent = on ? "縮める" : "広げる"; expand.setAttribute("aria-pressed", String(on)); fit(); text.focus();
+    }, { "aria-pressed": "false" });
+    const news = button("", () => ctx.toLatest(), { class: "pill", hidden: true });
+    const back = button("", () => {}, { class: "pill", hidden: true });
+    let backTo = 0;
+    back.addEventListener("click", () => { const n = backTo; ctx.jump(n, 0); });
+
+    const save = () => { if (text.value) store.set(key, JSON.stringify(draft)); else store.del(key); };
+    const fit = () => { text.style.height = "auto"; if (!form.classList.contains("tall")) text.style.height = Math.min(text.scrollHeight + 2, innerHeight * 0.34) + "px"; else text.style.height = ""; };
+    // 内容が変わったら別の投稿。同じ内容の再送なら同じIDのままなので二重にならない
+    const changed = () => { draft = { body: text.value, cid: newId() }; save(); fit(); };
+    text.addEventListener("input", () => { err.textContent = ""; changed(); });
+    text.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } });
+
+    const form = h("form", { class: "composer", "aria-label": "投稿欄", novalidate: true, on: { submit: async (e) => {
+      e.preventDefault();
+      if (sending) return;
+      err.textContent = "";
+      if (!text.value.trim()) { err.textContent = "本文を入力してください。"; text.focus(); return; }
+      if (text.value !== draft.body) changed();   // 自動入力などで input が届かなかった場合
+      sending = true; submit.disabled = true; text.readOnly = true; submit.textContent = "送信中";
+      let post = null;
+      try {
+        post = await run(db.rpc("sc_create_post", { p_thread_id: ctx.id, p_body: draft.body, p_client_id: draft.cid }).abortSignal(AbortSignal.timeout(20000)));
+      } catch (error) {
+        err.textContent = "投稿できませんでした。入力内容は残っています。" + explain(error);
+      }
+      sending = false; submit.disabled = false; text.readOnly = false; submit.textContent = "投稿する";
+      if (post) {
+        text.value = ""; changed();
+        if (form.classList.contains("tall")) expand.click();
+        try { await ctx.posted(post); } catch { say(`投稿しました（レス${post.no}）`); }
+      }
+    } } },
+    err, text,
+    h("div", { class: "composer-tools" },
+      button("引用", () => {
+        // 選択した行（なければカーソル行）の頭に引用記号をつける
+        const v = text.value, a = v.lastIndexOf("\n", text.selectionStart - 1) + 1;
+        let b = v.indexOf("\n", text.selectionEnd); if (b < 0) b = v.length;
+        const q = v.slice(a, b).split("\n").map((l) => "> " + l).join("\n");
+        text.setRangeText(q, a, b, "end"); changed(); text.focus();
+      }, { "aria-label": "選択した行を引用にする" }),
+      expand, submit));
+
+    const nav = h("nav", { class: "jumps", "aria-label": "スレッド内の移動" },
+      ctx.unread ? button("未読へ", () => ctx.jump(ctx.unread, 0)) : null,
+      button("自分の最終へ", () => ctx.own() ? ctx.jump(ctx.own(), 0) : say("自分のレスはまだありません"), { "aria-label": "自分の最終レスへ" }),
+      button("最新へ", () => ctx.toLatest(), { "aria-label": "最新レスへ" }));
+    const pills = h("div", { class: "pills" }, back, news);
+    const slot = h("div");
+    const node = h("div", { class: "dock-inner" }, pills, nav, slot);
+
+    const api = {
+      node,
+      draw() {
+        const closed = threadState(ctx.thread);
+        const next = ctx.thread.next_thread_id;
+        if (closed) slot.replaceChildren(h("p", { class: "closed" }, closed, next ? h("a", { href: url({ t: next }) }, "次スレへ") : ""));
+        else slot.replaceChildren(form);
+      },
+      insert(s) {
+        const at = document.activeElement === text ? text.selectionStart : text.value.length;
+        const lead = at > 0 && text.value[at - 1] !== "\n" ? "\n" : "";
+        text.setRangeText(lead + s, at, at, "end"); changed();
+        text.focus(); text.scrollTop = text.scrollHeight;
+      },
+      news(n) { news.hidden = !n; news.textContent = n ? `新着${n}件を見る` : ""; if (n) say(`新着レスが${n}件あります`); },
+      back(no) { backTo = no; back.hidden = !no; back.textContent = no ? `>>${no}へ戻る` : ""; },
+      destroy() { ro.disconnect(); },
+    };
+    const ro = new ResizeObserver(() => document.documentElement.style.setProperty("--dock", node.offsetHeight + "px"));
+    ro.observe(node);
+    api.draw();
+    requestAnimationFrame(fit);
+    return api;
+  }
+
+  // iPhoneのキーボードに投稿欄が隠れないよう、見えている範囲の下端に合わせる
+  if (window.visualViewport) {
+    const vv = visualViewport;
+    const place = () => {
+      const gap = vv.scale > 1.01 ? 0 : Math.max(0, innerHeight - vv.height - vv.offsetTop);
+      document.documentElement.style.setProperty("--kb", gap + "px");
+      document.documentElement.classList.toggle("keyboard", gap > 100);
+    };
+    vv.addEventListener("resize", place);
+    vv.addEventListener("scroll", place);
+  }
+
+  // ---------- 全文テキスト・検索 ----------
+
+  async function allPosts(id, from) {
+    const out = [];
+    for (let after = (from || 1) - 1; ;) {
+      const rows = await run(db.from("sc_posts").select(POST_COLS).eq("thread_id", id).gt("no", after).order("no").limit(500));
+      out.push(...rows);
+      if (rows.length < 500) return out;
+      after = rows[rows.length - 1].no;
+    }
+  }
+  const bodyOf = (p) => p.deleted_at ? "（このレスは削除されました）" : p.body;
+
+  function asText(t, posts) {
+    return [`スレッド：${t.title}`, t.description ? `説明：${t.description}` : "", t.rules ? `ルール：\n${t.rules}` : "", `レス数：${t.res_count}（日時は日本時間）`].filter(Boolean).join("\n")
+      + "\n\n" + posts.map((p) => `${p.no}　${nameOf(p.author_id)}　${fmt(p.created_at)}\n${bodyOf(p)}`).join("\n\n") + "\n";
+  }
+
+  async function textView(id, q, alive) {
+    const [t, read] = await Promise.all([getThread(id), run(db.from("sc_reads").select("last_read_no").eq("thread_id", id).maybeSingle())]);
+    if (!alive()) return;
+    if (!t) return notFound("このスレッドはありません。");
+    const from = Math.max(1, Number(q.get("from")) || 1);
+    const posts = await allPosts(id, from);
+    if (!alive()) return;
+    const last = read ? read.last_read_no : 0;
+    const content = asText(t, posts);
+    show(`${t.title}（テキスト）`,
+      h("div", { class: "thread-head" },
+        h("p", { class: "crumb" }, h("a", { href: url({ t: id }) }, "スレッドへ戻る")),
+        h("h1", {}, `${t.title}（テキスト）`),
+        h("p", { class: "links" },
+          from > 1 ? h("a", { href: url({ t: id, view: "text" }) }, "最初から表示") : null,
+          t.res_count > 100 ? h("a", { href: url({ t: id, view: "text", from: t.res_count - 99 }) }, "最新100件") : null,
+          last && last < t.res_count ? h("a", { href: url({ t: id, view: "text", from: last + 1 }) }, `未読（${last + 1}以降）`) : null,
+          button("表示中のテキストをコピー", () => copy(content, "コピーしました")))),
+      h("pre", { class: "fulltext", "aria-label": "全文" }, content));
+    const end = posts.length ? posts[posts.length - 1].no : 0;
+    if (end > last && from <= last + 1 && document.visibilityState === "visible") db.rpc("sc_mark_read", { p_thread_id: id, p_no: end }).then(() => {});
+  }
+
+  async function searchView(id, q, alive) {
+    const t = await getThread(id);
+    if (!alive()) return;
+    if (!t) return notFound("このスレッドはありません。");
+    const word = (q.get("q") || "").trim();
+    const rows = word ? await run(db.rpc("sc_search_posts", { p_thread_id: id, p_query: word })) : [];
+    if (!alive()) return;
+    const input = h("input", { id: "q", type: "search", enterkeyhint: "search", value: word });
+    show(`${t.title}を検索`,
+      h("div", { class: "thread-head" },
+        h("p", { class: "crumb" }, h("a", { href: url({ t: id }) }, "スレッドへ戻る")),
+        h("h1", {}, "スレッド内検索"),
+        h("form", { class: "search", role: "search", on: { submit: (e) => { e.preventDefault(); go(url({ t: id, view: "search", q: input.value.trim() }), true); } } },
+          h("label", { for: "q", class: "vh" }, `「${t.title}」の中を検索`), input, h("button", { type: "submit", class: "primary" }, "検索")),
+        word ? h("p", { class: "sub" }, rows.length >= 200 ? "200件以上あります。新しい順に200件を表示しています。" : `${rows.length}件見つかりました`) : null),
+      h("section", { class: "posts", "aria-label": "検索結果" }, rows.map((p) => {
+        // 一致した前後だけを抜き出す
+        const at = p.body.toLowerCase().indexOf(word.toLowerCase());
+        const s = Math.max(0, at - 60), cut = p.body.slice(s, s + 200);
+        const i = at - s;
+        const body = at < 0 ? [cut] : [s ? "…" : "", cut.slice(0, i), h("mark", {}, cut.slice(i, i + word.length)), cut.slice(i + word.length)];
+        return h("article", { class: "post" },
+          h("header", {}, h("a", { class: "no", href: resUrl(id, p.no), "aria-label": `レス${p.no}を開く` }, String(p.no)), h("span", { class: "author" }, ...author(p.author_id)), time(p.created_at)),
+          h("div", { class: "body" }, h("p", {}, ...body, s + 200 < p.body.length ? "…" : "")));
+      })));
+    if (!word) input.focus();
+  }
+
+  // ---------- 書き出し ----------
+
+  function asMarkdown(t, posts) {
+    return `# ${t.title}\n\n` + (t.description ? t.description + "\n\n" : "") + (t.rules ? `## ルール\n\n${t.rules}\n\n` : "") + "## ログ\n\n"
+      + posts.map((p) => `### ${p.no}　${nameOf(p.author_id)}　${fmt(p.created_at)}\n\n${bodyOf(p)}\n`).join("\n");
+  }
+  function asJson(t, posts) {
+    return {
+      id: t.id, title: t.title, description: t.description, rules: t.rules, max_res: t.max_res, res_count: t.res_count,
+      is_pinned: t.is_pinned, is_locked: t.is_locked, is_archived: t.is_archived, next_thread_id: t.next_thread_id, created_at: t.created_at,
+      posts: posts.map((p) => ({ no: p.no, author: nameOf(p.author_id), author_kind: (members.get(p.author_id) || {}).kind || "", created_at: p.created_at, deleted: !!p.deleted_at, body: p.body })),
+    };
+  }
+  async function saveFile(name, content, type) {
+    const file = new File([content], name, { type });
+    // iPhoneのホーム画面版ではダウンロードが効かないことがあるため、共有シートを使う
+    if (matchMedia("(pointer: coarse)").matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === "AbortError") return; }
+    }
+    const href = URL.createObjectURL(file);
+    const a = h("a", { href, download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
+  }
+  async function exportThread(id, kind) {
+    try {
+      const t = await getThread(id);
+      const posts = await allPosts(id);
+      const base = `sushi-ch_${id}_${new Date().toISOString().slice(0, 10)}`;
+      if (kind === "md") await saveFile(base + ".md", asMarkdown(t, posts), "text/markdown");
+      else await saveFile(base + ".json", JSON.stringify({ board: BOARD, exported_at: new Date().toISOString(), threads: [asJson(t, posts)] }, null, 2), "application/json");
+    } catch (e) { say(explain(e), true); }
+  }
+
+  // ---------- 管理 ----------
+
+  async function editView(id, from, alive) {
+    if (!adminOnly()) return;
+    const all = await run(db.from("sc_threads").select("id,title").order("id", { ascending: false }));
+    const t = id ? await getThread(id) : null;
+    const prev = from ? await getThread(from) : null;
+    if (!alive()) return;
+    if (id && !t) return notFound("このスレッドはありません。");
+    const init = t || { title: prev ? nextTitle(prev.title) : "", description: prev ? prev.description : "", rules: prev ? prev.rules : "", max_res: prev ? prev.max_res : 1000 };
+
+    const title = h("input", { id: "f-title", maxlength: "120", required: true, value: init.title });
+    const desc = h("textarea", { id: "f-desc", rows: "3", maxlength: "2000" }); desc.value = init.description;
+    const rules = h("textarea", { id: "f-rules", rows: "5", maxlength: "4000" }); rules.value = init.rules;
+    const max = h("input", { id: "f-max", type: "number", inputmode: "numeric", min: "1", max: "10000", value: String(init.max_res) });
+    const next = h("select", { id: "f-next" }, h("option", { value: "" }, "なし"), all.filter((x) => x.id !== id).map((x) => h("option", { value: String(x.id), selected: !!t && t.next_thread_id === x.id }, x.title)));
+    const err = h("p", { class: "form-error", role: "alert" });
+    const submit = h("button", { type: "submit", class: "primary" }, t ? "保存する" : "作成する");
+
+    show(t ? "スレッド編集" : "スレッド作成",
+      h("form", { class: "sheet", novalidate: true, on: { submit: async (e) => {
+        e.preventDefault();
+        err.textContent = "";
+        const m = Number(max.value);
+        if (!title.value.trim()) { err.textContent = "タイトルを入力してください。"; return; }
+        if (!Number.isInteger(m) || m < 1 || m > 10000) { err.textContent = "レス数の上限は1〜10000で入力してください。"; return; }
+        submit.disabled = true;
+        const row = { title: title.value.trim(), description: desc.value.trim(), rules: rules.value.trim(), max_res: m, next_thread_id: next.value ? Number(next.value) : null };
+        try {
+          const saved = await run((t ? db.from("sc_threads").update(row).eq("id", id) : db.from("sc_threads").insert(row)).select("id").single());
+          if (prev) await run(db.from("sc_threads").update({ next_thread_id: saved.id }).eq("id", prev.id));
+          go(url({ t: saved.id }), true);
+          say(t ? "保存しました" : "スレッドを作成しました");
+        } catch (e2) { err.textContent = explain(e2); submit.disabled = false; }
+      } } },
+      h("h1", {}, t ? "スレッド編集" : "スレッド作成"),
+      prev ? h("p", { class: "sub" }, `「${prev.title}」の次スレとしてリンクします。`) : null,
+      h("label", { for: "f-title" }, "タイトル"), title,
+      h("label", { for: "f-desc" }, "説明"), desc,
+      h("label", { for: "f-rules" }, "ルール"), rules,
+      h("label", { for: "f-max" }, "レス数の上限"), max,
+      h("label", { for: "f-next" }, "次スレ"), next,
+      err,
+      h("div", { class: "actions" }, submit, h("a", { href: t ? url({ t: id }) : "./" }, "やめる"))));
+  }
+  function nextTitle(s) {
+    const m = /^(.*?)(\d+)(\D*)$/.exec(s);
+    return m ? m[1] + (Number(m[2]) + 1) + m[3] : s + " 2";
+  }
+
+  async function adminView(alive) {
+    if (!adminOnly()) return;
+    const threads = await run(db.from("sc_threads").select(THREAD_COLS).order("is_archived").order("id", { ascending: false }));
+    if (!alive()) return;
+    const again = async (msg) => { await loadMembers(); drawHeader(); const y = scrollY; await route(y); say(msg); };
+    const act = async (fn, msg) => { try { await fn(); await again(msg); } catch (e) { say(explain(e), true); } };
+    const update = (t, patch, msg) => act(() => run(db.from("sc_threads").update(patch).eq("id", t.id).select("id").single()), msg);
+
+    const threadRow = (t) => h("li", {},
+      h("a", { class: "thread-title", href: url({ t: t.id }) }, t.title),
+      h("p", { class: "sub" }, [`${t.res_count}/${t.max_res}レス`, t.is_pinned && "ピン留め中", t.is_locked && "ロック中", t.is_archived && "過去ログ"].filter(Boolean).join("　")),
+      h("div", { class: "row-actions", role: "group", "aria-label": `${t.title}の操作` },
+        h("a", { href: url({ t: t.id, view: "edit" }) }, "編集"),
+        button(t.is_pinned ? "ピン留めを外す" : "ピン留めする", () => update(t, { is_pinned: !t.is_pinned }, t.is_pinned ? "ピン留めを外しました" : "ピン留めしました")),
+        button(t.is_locked ? "ロックを解除する" : "ロックする", () => update(t, { is_locked: !t.is_locked }, t.is_locked ? "ロックを解除しました" : "ロックしました")),
+        button(t.is_archived ? "過去ログから戻す" : "過去ログへ移す", () => update(t, { is_archived: !t.is_archived }, t.is_archived ? "一覧に戻しました" : "過去ログへ移しました")),
+        t.next_thread_id ? null : h("a", { href: url({ view: "new", from: t.id }) }, "次スレを作る"),
+        button("Markdown保存", () => exportThread(t.id, "md")),
+        button("JSON保存", () => exportThread(t.id, "json")),
+        button("削除", () => {
+          if (confirm(`「${t.title}」と${t.res_count}件のレスをすべて削除します。元に戻せません。`)) act(() => run(db.from("sc_threads").delete().eq("id", t.id)), "スレッドを削除しました");
+        }, { class: "danger" })));
+
+    const field = (id, label, input) => { input.id = id; return h("div", { class: "field" }, h("label", { for: id }, label), input); };
+    const memberFields = (k, m) => ({
+      name: h("input", { maxlength: "30", value: m.name || "" }),
+      icon: h("input", { maxlength: "16", value: m.icon || "" }),
+      kind: h("input", { maxlength: "30", value: m.kind || "" }),
+      color: h("input", { type: "color", value: m.color || "#3E6652" }),
+    });
+    const layout = (k, f) => [field(k + "-name", "名前", f.name), field(k + "-icon", "アイコン", f.icon), field(k + "-kind", "種別", f.kind), field(k + "-color", "カラー", f.color)];
+
+    const memberRow = (m) => {
+      const f = memberFields(m.id, m);
+      return h("li", {}, h("details", {},
+        h("summary", {}, ...author(m.id), h("span", { class: "sub" }, `　${[m.kind, m.role === "admin" && m.kind !== "管理者" && "管理者", !m.is_active && "停止中"].filter(Boolean).join("　")}`)),
+        h("form", { class: "member-form", novalidate: true, on: { submit: (e) => {
+          e.preventDefault();
+          act(() => run(db.from("sc_members").update({ name: f.name.value.trim(), icon: f.icon.value.trim(), kind: f.kind.value.trim(), color: f.color.value }).eq("id", m.id).select("id").single()), "保存しました");
+        } } }, ...layout(m.id, f),
+        h("div", { class: "actions" },
+          h("button", { type: "submit", class: "primary" }, "保存する"),
+          m.id === me.id ? null : button(m.is_active ? "アクセスを停止する" : "停止を解除する", () => {
+            if (!m.is_active || confirm(`${m.name}のアクセスを停止します。閲覧も書き込みもすぐにできなくなります。`)) act(() => run(db.from("sc_members").update({ is_active: !m.is_active }).eq("id", m.id).select("id").single()), m.is_active ? "停止しました" : "停止を解除しました");
+          }, { class: m.is_active ? "danger" : "" })))));
+    };
+
+    const nf = memberFields("new", {});
+    const email = h("input", { type: "email", autocapitalize: "off", autocomplete: "off" });
+    show("管理",
+      h("div", { class: "page-head" }, h("h1", {}, "管理")),
+      h("section", { class: "block", "aria-labelledby": "h-t" },
+        h("div", { class: "block-head" }, h("h2", { id: "h-t" }, "スレッド"), h("a", { href: "?view=new" }, "スレッド作成")),
+        threads.length ? h("ul", { class: "threads admin" }, threads.map(threadRow)) : h("p", { class: "notice" }, "スレッドはまだありません。")),
+      h("section", { class: "block", "aria-labelledby": "h-m" },
+        h("div", { class: "block-head" }, h("h2", { id: "h-m" }, "参加者")),
+        h("ul", { class: "members" }, [...members.values()].map(memberRow),
+          h("li", {}, h("details", {}, h("summary", {}, "参加者を追加"),
+            h("p", { class: "sub" }, "先にSupabaseの Authentication → Users でアカウントを作成し、そのメールアドレスを入力します。"),
+            h("form", { class: "member-form", novalidate: true, on: { submit: (e) => {
+              e.preventDefault();
+              if (!email.value.trim() || !nf.name.value.trim()) { say("メールアドレスと名前を入力してください。", true); return; }
+              act(() => run(db.rpc("sc_add_member", { p_email: email.value, p_name: nf.name.value, p_icon: nf.icon.value, p_color: nf.color.value, p_kind: nf.kind.value })), "参加者を追加しました");
+            } } }, field("new-email", "メールアドレス", email), ...layout("new", nf),
+            h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "追加する"))))))));
+  }
+
+  // ---------- 設定 ----------
+
+  function settingsView() {
+    const cur = store.get("sc-theme") || "auto";
+    const theme = h("select", { id: "theme", on: { change: () => { store.set("sc-theme", theme.value); applyTheme(); } } },
+      [["auto", "端末に合わせる"], ["light", "ライト"], ["dark", "ダーク"]].map(([v, l]) => h("option", { value: v, selected: v === cur }, l)));
+    show("設定", h("div", { class: "sheet" },
+      h("h1", {}, "設定"),
+      h("p", {}, "ログイン中：", ...author(me.id), me.kind ? `（${me.kind}）` : ""),
+      h("label", { for: "theme" }, "表示"), theme,
+      h("div", { class: "actions" }, button("ログアウト", async () => { await signOut(); location.replace("./"); }))));
+  }
+
+  // ---------- 起動 ----------
+
+  async function start() {
+    applyTheme();
+    history.scrollRestoration = "manual";
+    drawHeader();
+    const c = window.SUSHI_CONFIG || {};
+    if (!/^https?:\/\/[\w.:-]+\/?$/.test(c.supabaseUrl || "") || !/^[\w.-]+$/.test(c.supabaseKey || "")) {
+      show("", h("div", { class: "notice" }, h("p", {}, "config.js にSupabaseのURLと公開キーを設定してください。")));
+      return;
+    }
+    // 秘密のキーが貼られていたら動かさない
+    let role = "";
+    try { role = JSON.parse(atob(c.supabaseKey.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).role; } catch { /* 新形式のキー */ }
+    if (c.supabaseKey.startsWith("sb_secret_") || role === "service_role") {
+      show("", h("div", { class: "notice", role: "alert" }, h("p", {}, "config.js に秘密のキーが入っています。公開キーに差し替え、秘密のキーはSupabaseで作り直してください。")));
+      return;
+    }
+    db = supabase.createClient(c.supabaseUrl.replace(/\/$/, ""), c.supabaseKey, { auth: { storageKey: "sc-auth", persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+    // 別のタブでログアウト・期限切れになったら、この画面も閉じる
+    db.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT" && me) { store.wipe(); location.replace("./"); }
+    });
+    try { await enter(); }
+    catch (e) { show("エラー", h("div", { class: "notice", role: "alert" }, h("p", {}, explain(e)), button("もう一度読み込む", () => location.reload()))); }
+  }
+  start();
+})();
