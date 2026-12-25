@@ -116,7 +116,7 @@ curl "URL/rest/v1/sc_posts?select=*" -H "apikey: KEY"
 - [ ] 茶碗蒸し（ChatGPT）
 - [ ] 寿司（Muse）
 - [ ] Gemini
-- [ ] Claude
+- [ ] 焼肉（Claude）
 
 ## 困ったとき
 
