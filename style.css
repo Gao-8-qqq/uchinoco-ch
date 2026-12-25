@@ -179,3 +179,37 @@ input[type="color"] { width: 64px; height: 42px; padding: 4px; }
   .threads:not(.admin) .thread-title { grid-column: 1 / -1; }
 }
 @media (max-width: 380px) { .whoami-label { display: none; } }
+
+/* 添付 */
+.files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.files .image { display: block; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; background: var(--bg); }
+.files img { display: block; max-width: min(100%, 340px); max-height: 340px; min-width: 60px; min-height: 60px; }
+.files .file { display: inline-block; border: 1px solid var(--border); border-radius: 4px; padding: 7px 11px; font-size: 14px; }
+.picked:empty { display: none; }
+.picked { font-size: 13px; max-height: 20vh; overflow-y: auto; }
+.picked li { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.picked button { min-height: 34px; padding: 0 4px; white-space: nowrap; }
+.attach { color: var(--link); font-size: 14px; min-height: 40px; padding: 0 10px; display: inline-flex; align-items: center; cursor: pointer; }
+.attach:has(+ input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+
+/* トーク表示 */
+.day-line { text-align: center; font-size: 12px; color: var(--sub); padding: 10px 0 4px; }
+.talk .posts[aria-label="レス一覧"] { background: none; border: 0; padding: 4px 0 8px; }
+.talk .posts[aria-label="レス一覧"] .post { border: 0; background: none; padding: 5px 56px 3px calc(var(--side) + 42px); position: relative; display: flex; flex-direction: column; align-items: flex-start; }
+.talk .posts[aria-label="レス一覧"] .post.mine { padding: 5px var(--side) 3px 72px; align-items: flex-end; }
+.talk .posts[aria-label="レス一覧"] .post > header { font-size: 12px; gap: 0 7px; }
+.talk .posts[aria-label="レス一覧"] time { font-size: 12px; }
+.talk .posts[aria-label="レス一覧"] .date { display: none; }
+.talk .posts[aria-label="レス一覧"] .face { position: absolute; left: var(--side); top: 9px; width: 34px; height: 34px; border-radius: 50%; background: var(--surface); border: 1px solid var(--border); display: grid; place-items: center; font-size: 19px; line-height: 1; margin: 0; }
+.talk .posts[aria-label="レス一覧"] .mine .author, .talk .posts[aria-label="レス一覧"] .you { display: none; }
+.talk .posts[aria-label="レス一覧"] .body { background: var(--surface); border: 1px solid var(--border); border-radius: 4px 14px 14px 14px; padding: 7px 12px; line-height: 1.65; max-width: 100%; margin-top: 2px; }
+.talk .posts[aria-label="レス一覧"] .mine .body { background: var(--mine); border-color: transparent; border-radius: 14px 4px 14px 14px; }
+.talk .posts[aria-label="レス一覧"] .body:empty { display: none; }
+.talk .posts[aria-label="レス一覧"] .body pre { max-width: 100%; }
+.talk .posts[aria-label="レス一覧"] .post.target .body { outline: 2px solid var(--accent); outline-offset: 1px; }
+.talk .posts[aria-label="レス一覧"] .post > footer { display: none; margin: 0; }
+.talk .posts[aria-label="レス一覧"] .post.open > footer { display: flex; }
+.talk .posts[aria-label="レス一覧"] .unread-line { background: none; border: 0; text-align: center; padding: 8px 0 4px; }
+:root { --mine: #DCE8DF; }
+:root[data-theme="dark"] { --mine: #2F4438; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --mine: #2F4438; } }

@@ -4,7 +4,16 @@
   const BOARD = "うちの子ちゃんねる";
   const PAGE = 50;
   const THREAD_COLS = "id,title,description,rules,max_res,res_count,is_pinned,is_locked,is_archived,next_thread_id,created_at,last_post_at";
-  const POST_COLS = "id,no,author_id,body,created_at,deleted_at";
+  const POST_COLS = "id,no,author_id,body,created_at,deleted_at,files:sc_files(id,path,name,mime,size)";
+  const BUCKET = "sc-files";
+  const MAX_FILES = 4;
+  const MAX_SIZE = 10 * 1024 * 1024;
+  const TYPES = {
+    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", pdf: "application/pdf",
+    txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", zip: "application/zip",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  };
 
   const $main = document.getElementById("main");
   const $header = document.getElementById("site-header");
@@ -53,7 +62,7 @@
     const p = Object.fromEntries(DATE.formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
     return `${p.year}/${p.month}/${p.day}(${p.weekday}) ${p.hour}:${p.minute}`;
   }
-  const time = (iso) => h("time", { datetime: iso }, fmt(iso));
+  const time = (iso) => { const [d, t] = fmt(iso).split(" "); return h("time", { datetime: iso }, h("span", { class: "date" }, d + " "), t); };
 
   let statusTimer = 0;
   function say(text, isError) {
@@ -67,6 +76,7 @@
     const m = (error && error.message) || String(error);
     if (/[ぁ-んァ-ヶ一-龠]/.test(m)) return m;
     if (/fetch|network|load failed|timeout|abort|timed out/i.test(m)) return "通信できませんでした。電波の状態を確認して、もう一度お試しください。";
+    if (/mime type|exceeded the maximum|too large/i.test(m)) return "このファイルは添付できません（種類か大きさの制限）。";
     if (/jwt|token|session/i.test(m)) return "ログインの有効期限が切れました。もう一度ログインしてください。";
     if (/row-level security|permission denied/i.test(m)) return "この操作をする権限がありません。";
     return "うまくいきませんでした。もう一度お試しください。（" + m + "）";
@@ -85,7 +95,7 @@
     // 会話や下書きに関わるものを端末から消す（表示設定だけ残す）
     wipe() {
       try {
-        for (const k of Object.keys(localStorage)) if (k.startsWith("sc-") && k !== "sc-theme") localStorage.removeItem(k);
+        for (const k of Object.keys(localStorage)) if (k.startsWith("sc-") && k !== "sc-theme" && k !== "sc-view") localStorage.removeItem(k);
       } catch { /* 同上 */ }
     },
   };
@@ -128,6 +138,10 @@
     light.content = t === "dark" ? "#191A18" : "#F7F7F5";
     dark.content = t === "light" ? "#F7F7F5" : "#191A18";
   }
+
+  // 掲示板表示とトーク表示。中身は同じで、見た目だけを変える
+  const isTalk = () => store.get("sc-view") === "talk";
+  const applyView = () => document.documentElement.classList.toggle("talk", isTalk());
 
   // ---------- 画面の切り替え ----------
 
@@ -403,6 +417,7 @@
     const posts = new Map();
     let lo = 1, hi = 0;               // 表示中の範囲（番号は欠番なし）
     let pendingNew = 0;
+    let signedAt = Date.now();
 
     const $posts = h("section", { class: "posts", "aria-label": "レス一覧" });
     const $older = button("前のレスを読み込む", () => more(-1), { class: "more" });
@@ -417,7 +432,7 @@
       const isMine = p.author_id === me.id;
       const body = h("div", { class: "body" });
       if (p.deleted_at) body.append(h("p", { class: "deleted" }, "このレスは削除されました"));
-      else body.append(SushiMarkdown.render(p.body, { hrefFor: (n) => resUrl(id, n) }));
+      else if (p.body) body.append(SushiMarkdown.render(p.body, { hrefFor: (n) => resUrl(id, n) }));
       return h("article", { id: "r" + no, "data-no": String(no), "aria-label": `レス${no} ${nameOf(p.author_id)}`, class: isMine ? "post mine" : "post" },
         h("header", {},
           h("a", { class: "no", href: resUrl(id, no), "aria-label": `レス${no}へのリンク` }, String(no)),
@@ -425,22 +440,24 @@
           isMine ? h("span", { class: "you" }, "自分") : null,
           time(p.created_at)),
         body,
+        p.deleted_at ? null : fileNodes(p.files),
         p.deleted_at ? null : h("footer", {},
           writable() ? button("返信", () => composer.insert(`>>${no}\n`), { "aria-label": `レス${no}に返信` }) : null,
           writable() ? button("引用", () => composer.insert(quote(p, body)), { "aria-label": `レス${no}を引用` }) : null,
-          button("コピー", () => copy(p.body, `レス${no}をコピーしました`), { "aria-label": `レス${no}をコピー` }),
+          p.body ? button("コピー", () => copy(p.body, `レス${no}をコピーしました`), { "aria-label": `レス${no}をコピー` }) : null,
           me.role === "admin" ? button("削除", () => removePost(p), { "aria-label": `レス${no}を削除`, class: "danger" }) : null));
     }
 
     function quote(p, body) {
       const sel = getSelection();
       const part = sel && !sel.isCollapsed && body.contains(sel.anchorNode) && body.contains(sel.focusNode) ? sel.toString() : p.body;
+      if (!part.trim()) return `>>${p.no}\n`;
       return `>>${p.no}\n` + part.trim().split("\n").map((l) => "> " + l).join("\n") + "\n";
     }
 
     async function removePost(p) {
       if (!confirm(`レス${p.no}（${nameOf(p.author_id)}）を削除します。本文は元に戻せません。`)) return;
-      try { await run(db.rpc("sc_delete_post", { p_post_id: p.id })); view.onPost({ ...p, thread_id: id, body: "", deleted_at: new Date().toISOString() }); say(`レス${p.no}を削除しました`); }
+      try { await run(db.rpc("sc_delete_post", { p_post_id: p.id })); if (p.files.length) await removeFiles(p.files.map((f) => f.path)); view.onPost({ ...p, thread_id: id, body: "", files: [], deleted_at: new Date().toISOString() }); say(`レス${p.no}を削除しました`); }
       catch (e) { say(explain(e), true); }
     }
 
@@ -470,7 +487,40 @@
       const target = firstUnread && $posts.querySelector("#r" + firstUnread);
       if (line) line.remove();
       if (target) target.before(h("p", { class: "unread-line", id: "unread" }, "ここから未読"));
+      drawDays();
+      if (rows.some((p) => p.files && p.files.length)) signFiles({ querySelectorAll: (q) => rows.flatMap((p) => [...(document.getElementById("r" + p.no) || $posts).querySelectorAll(q)]) }).catch(() => {});
     }
+
+    // トーク表示では、日付が変わるところに区切りを入れる
+    function drawDays() {
+      for (const e of $posts.querySelectorAll(".day-line")) e.remove();
+      if (!isTalk()) return;
+      let last = "";
+      for (const e of $posts.querySelectorAll("article")) {
+        const day = fmt(posts.get(Number(e.dataset.no)).created_at).split(" ")[0];
+        if (day !== last) e.before(h("p", { class: "day-line" }, day));
+        last = day;
+      }
+    }
+    const viewButton = button("", () => {
+      const seen = [...$posts.querySelectorAll("article")].find((e) => e.getBoundingClientRect().bottom > 60);
+      const end = nearBottom();
+      store.set("sc-view", isTalk() ? "board" : "talk");
+      applyView(); drawDays(); drawViewButton();
+      if (end) scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+      else if (seen && scrollY > 200) seen.scrollIntoView({ block: "start", behavior: "instant" });
+    });
+    const drawViewButton = () => { viewButton.textContent = isTalk() ? "掲示板表示にする" : "トーク表示にする"; };
+    drawViewButton();
+    // トーク表示では、吹き出しを押すと返信などのボタンが出る
+    $posts.addEventListener("click", (e) => {
+      if (!isTalk() || e.target.closest("a, button") || !getSelection().isCollapsed) return;
+      const a = e.target.closest("article");
+      if (!a) return;
+      const open = !a.classList.contains("open");
+      for (const x of $posts.querySelectorAll(".open")) x.classList.remove("open");
+      a.classList.toggle("open", open);
+    });
 
     async function openWindow(a, b) {
       a = Math.max(1, a); b = Math.min(thread.res_count, b);
@@ -489,7 +539,7 @@
           const a = Math.max(1, lo - PAGE);
           const rows = await range(a, lo - 1);
           if (!alive()) return;
-          const anchorEl = $posts.firstElementChild, top = anchorEl ? anchorEl.getBoundingClientRect().top : 0;
+          const anchorEl = $posts.querySelector("article"), top = anchorEl ? anchorEl.getBoundingClientRect().top : 0;
           add(rows); lo = a; drawMeta();
           if (anchorEl && anchorEl.isConnected) scrollBy({ top: anchorEl.getBoundingClientRect().top - top, behavior: "instant" });
         } else {
@@ -609,29 +659,34 @@
         thread.description ? h("p", { class: "description" }, thread.description) : null,
         thread.rules ? h("details", { open: !ownNo }, h("summary", {}, "ルール"), h("p", { class: "description" }, thread.rules)) : null,
         h("p", { class: "links" },
+          viewButton,
           h("a", { href: url({ t: id, view: "text" }) }, "全文テキスト"),
           h("a", { href: url({ t: id, view: "search" }) }, "スレッド内検索"),
           me.role === "admin" ? h("a", { href: url({ t: id, view: "edit" }) }, "スレッド編集") : null)),
       $older, $posts, $empty, $newer);
     setDock(composer.node);
 
-    const onScroll = () => { if (nearBottom()) { if (pendingNew && hi >= thread.res_count) { pendingNew = 0; composer.news(0); } markRead(); } };
+    // 一番下を見ているときに画像が読み込まれたら、下端に合わせ直す
+    let atEnd = true;
+    $posts.addEventListener("load", () => { if (atEnd) scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }); }, true);
+    const onScroll = () => { atEnd = nearBottom(); if (atEnd) { if (pendingNew && hi >= thread.res_count) { pendingNew = 0; composer.news(0); } markRead(); } };
     addEventListener("scroll", onScroll, { passive: true });
 
     view = {
       threadId: id, jump,
       onPost(p) {
         if (Number(p.thread_id) !== id) return;
-        if (posts.has(p.no)) { if (p.deleted_at && !posts.get(p.no).deleted_at) add([{ ...posts.get(p.no), body: "", deleted_at: p.deleted_at }]); }
+        if (posts.has(p.no)) { if (p.deleted_at && !posts.get(p.no).deleted_at) add([{ ...posts.get(p.no), body: "", files: [], deleted_at: p.deleted_at }]); }
         else sync().catch(() => {});
       },
       onThread() { sync().catch(() => {}); },
       async refresh() {
         await sync();
         if (!alive() || hi < lo) return;
+        if (Date.now() - signedAt > 50 * 60000) { signedAt = Date.now(); signFiles($posts).catch(() => {}); }
         const gone = await run(db.from("sc_posts").select("no,deleted_at").eq("thread_id", id).gte("no", lo).lte("no", hi).not("deleted_at", "is", null));
         if (!alive()) return;
-        for (const g of gone) { const p = posts.get(g.no); if (p && !p.deleted_at) add([{ ...p, body: "", deleted_at: g.deleted_at }]); }
+        for (const g of gone) { const p = posts.get(g.no); if (p && !p.deleted_at) add([{ ...p, body: "", files: [], deleted_at: g.deleted_at }]); }
         markRead();
       },
       destroy() { removeEventListener("scroll", onScroll); composer.destroy(); },
@@ -673,6 +728,21 @@
       const on = form.classList.toggle("tall");
       expand.textContent = on ? "縮める" : "広げる"; expand.setAttribute("aria-pressed", String(on)); fit(); text.focus();
     }, { "aria-pressed": "false" });
+    // 添付：選んだ時点では端末の中だけ。投稿するときに送る
+    let files = [];
+    const picked = h("ul", { class: "picked", "aria-label": "添付するファイル" });
+    const drawPicked = () => picked.replaceChildren(...files.map((f) => h("li", {}, h("span", {}, `${f.name}（${sizeText(f.blob.size)}）`),
+      button("外す", () => { if (sending) return; files = files.filter((x) => x !== f); draft.cid = newId(); drawPicked(); }, { "aria-label": `${f.name}を外す` }))));
+    const pick = async (list) => {
+      err.textContent = "";
+      for (const file of list) {
+        if (files.length >= MAX_FILES) { err.textContent = `添付できるのは${MAX_FILES}つまでです。`; break; }
+        try { files.push(await prepare(file)); draft.cid = newId(); drawPicked(); } catch (e) { err.textContent = explain(e); }
+      }
+    };
+    const input = h("input", { type: "file", id: "attach", class: "offscreen", multiple: true, accept: "image/jpeg,image/png,image/gif,image/webp,.pdf,.txt,.md,.csv,.json,.zip,.docx,.xlsx", "aria-label": "ファイルを添付",
+      on: { change: async () => { const l = [...input.files]; input.value = ""; await pick(l); } } });
+    text.addEventListener("paste", (e) => { const l = [...((e.clipboardData && e.clipboardData.files) || [])]; if (l.length) { e.preventDefault(); pick(l); } });
     const news = button("", () => ctx.toLatest(), { class: "pill", hidden: true });
     const back = button("", () => {}, { class: "pill", hidden: true });
     let backTo = 0;
@@ -689,23 +759,30 @@
       e.preventDefault();
       if (sending) return;
       err.textContent = "";
-      if (!text.value.trim()) { err.textContent = "本文を入力してください。"; text.focus(); return; }
+      if (!text.value.trim() && !files.length) { err.textContent = "本文を入力してください。"; text.focus(); return; }
       if (text.value !== draft.body) changed();   // 自動入力などで input が届かなかった場合
       sending = true; submit.disabled = true; text.readOnly = true; submit.textContent = "送信中";
       let post = null;
       try {
-        post = await run(db.rpc("sc_create_post", { p_thread_id: ctx.id, p_body: draft.body, p_client_id: draft.cid }).abortSignal(AbortSignal.timeout(20000)));
+        for (const [i, f] of files.entries()) {
+          if (f.path) continue;              // 送り直しのときは、送れた分を飛ばす
+          submit.textContent = `送信中 ${i + 1}/${files.length}`;
+          const path = `${me.id}/${newId()}.${f.ext}`;
+          await run(db.storage.from(BUCKET).upload(path, f.blob, { contentType: f.mime, upsert: false }));
+          f.path = path;
+        }
+        post = await run(db.rpc("sc_create_post", { p_thread_id: ctx.id, p_body: draft.body, p_client_id: draft.cid, p_files: files.map((f) => ({ path: f.path, name: f.name })) }).abortSignal(AbortSignal.timeout(20000)));
       } catch (error) {
         err.textContent = "投稿できませんでした。入力内容は残っています。" + explain(error);
       }
       sending = false; submit.disabled = false; text.readOnly = false; submit.textContent = "投稿する";
       if (post) {
-        text.value = ""; changed();
+        text.value = ""; files = []; drawPicked(); changed();
         if (form.classList.contains("tall")) expand.click();
         try { await ctx.posted(post); } catch { say(`投稿しました（レス${post.no}）`); }
       }
     } } },
-    err, text,
+    err, picked, text,
     h("div", { class: "composer-tools" },
       button("引用", () => {
         // 選択した行（なければカーソル行）の頭に引用記号をつける
@@ -714,7 +791,7 @@
         const q = v.slice(a, b).split("\n").map((l) => "> " + l).join("\n");
         text.setRangeText(q, a, b, "end"); changed(); text.focus();
       }, { "aria-label": "選択した行を引用にする" }),
-      expand, submit));
+      expand, h("label", { for: "attach", class: "attach" }, "ファイル"), input, submit));
 
     const nav = h("nav", { class: "jumps", "aria-label": "スレッド内の移動" },
       ctx.unread ? button("未読へ", () => ctx.jump(ctx.unread, 0)) : null,
@@ -761,6 +838,59 @@
     vv.addEventListener("scroll", place);
   }
 
+  // ---------- 添付ファイル ----------
+
+  const sizeText = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + "MB" : Math.max(1, Math.round(n / 1024)) + "KB";
+  const extOf = (name) => (/\.([a-z0-9]+)$/i.exec(name) || ["", ""])[1].toLowerCase();
+
+  // 写真は撮影場所などの情報を落とし、大きすぎれば縮める
+  async function prepare(file) {
+    const ext = extOf(file.name);
+    const photo = /^image\/(jpeg|webp|hei[cf])$/.test(file.type) || /^hei[cf]$/.test(ext) || (file.type === "image/png" && file.size > 3 * 1024 * 1024);
+    if (photo) {
+      try {
+        const img = await createImageBitmap(file, { imageOrientation: "from-image" });
+        const k = Math.min(1, 2400 / Math.max(img.width, img.height));
+        const c = h("canvas", { width: Math.round(img.width * k), height: Math.round(img.height * k) });
+        const g = c.getContext("2d");
+        g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.86));
+        if (blob) return { blob, name: file.name.replace(/\.[^.]+$/, "") + ".jpg", mime: "image/jpeg", ext: "jpg" };
+      } catch { /* 下で断る */ }
+      throw new Error(`「${file.name}」を写真として読み込めませんでした。`);
+    }
+    const mime = TYPES[ext];
+    if (!mime) throw new Error(`「${file.name}」は添付できない種類です。画像・PDF・テキスト・Word・Excel・ZIPが使えます。`);
+    if (file.size > MAX_SIZE) throw new Error(`「${file.name}」は大きすぎます（10MBまで）。`);
+    if (!file.size) throw new Error(`「${file.name}」は空のファイルです。`);
+    return { blob: file, name: file.name, mime, ext };
+  }
+
+  // 期限つきのURLを発行して、画像とリンクに入れる
+  async function signFiles(root) {
+    const els = [...root.querySelectorAll("[data-path]")];
+    if (!els.length) return;
+    const paths = [...new Set(els.map((e) => e.dataset.path))];
+    for (let i = 0; i < paths.length; i += 100) {
+      const { data } = await db.storage.from(BUCKET).createSignedUrls(paths.slice(i, i + 100), 3600);
+      const map = new Map((data || []).map((d) => [d.path, d.signedUrl]));
+      for (const e of els) { const u = map.get(e.dataset.path); if (u) e.tagName === "IMG" ? (e.src = u) : (e.href = u); }
+    }
+  }
+
+  function fileNodes(files) {
+    if (!files || !files.length) return null;
+    return h("ul", { class: "files", "aria-label": "添付ファイル" }, files.map((f) => {
+      const image = f.mime.startsWith("image/");
+      return h("li", {}, h("a", { "data-path": f.path, target: "_blank", rel: "noopener noreferrer", class: image ? "image" : "file" },
+        image ? h("img", { "data-path": f.path, alt: `添付画像：${f.name}`, loading: "lazy" }) : `${f.name}（${sizeText(f.size)}）`));
+    }));
+  }
+  async function removeFiles(paths) {
+    for (let i = 0; i < paths.length; i += 100) await db.storage.from(BUCKET).remove(paths.slice(i, i + 100));
+  }
+
   // ---------- 全文テキスト・検索 ----------
 
   async function allPosts(id, from) {
@@ -772,7 +902,7 @@
       after = rows[rows.length - 1].no;
     }
   }
-  const bodyOf = (p) => p.deleted_at ? "（このレスは削除されました）" : p.body;
+  const bodyOf = (p) => p.deleted_at ? "（このレスは削除されました）" : [p.body, ...(p.files || []).map((f) => `［添付：${f.name}］`)].filter(Boolean).join("\n");
 
   function asText(t, posts) {
     return [`スレッド：${t.title}`, t.description ? `説明：${t.description}` : "", t.rules ? `ルール：\n${t.rules}` : "", `レス数：${t.res_count}（日時は日本時間）`].filter(Boolean).join("\n")
@@ -840,7 +970,7 @@
     return {
       id: t.id, title: t.title, description: t.description, rules: t.rules, max_res: t.max_res, res_count: t.res_count,
       is_pinned: t.is_pinned, is_locked: t.is_locked, is_archived: t.is_archived, next_thread_id: t.next_thread_id, created_at: t.created_at,
-      posts: posts.map((p) => ({ no: p.no, author: nameOf(p.author_id), author_kind: (members.get(p.author_id) || {}).kind || "", created_at: p.created_at, deleted: !!p.deleted_at, body: p.body })),
+      posts: posts.map((p) => ({ no: p.no, author: nameOf(p.author_id), author_kind: (members.get(p.author_id) || {}).kind || "", created_at: p.created_at, deleted: !!p.deleted_at, body: p.body, files: (p.files || []).map((f) => f.name) })),
     };
   }
   async function saveFile(name, content, type) {
@@ -934,7 +1064,11 @@
         button("Markdown保存", () => exportThread(t.id, "md")),
         button("JSON保存", () => exportThread(t.id, "json")),
         button("削除", () => {
-          if (confirm(`「${t.title}」と${t.res_count}件のレスをすべて削除します。元に戻せません。`)) act(() => run(db.from("sc_threads").delete().eq("id", t.id)), "スレッドを削除しました");
+          if (confirm(`「${t.title}」と${t.res_count}件のレスをすべて削除します。元に戻せません。`)) act(async () => {
+            const paths = (await allPosts(t.id)).flatMap((p) => p.files.map((f) => f.path));
+            await run(db.from("sc_threads").delete().eq("id", t.id));
+            await removeFiles(paths);
+          }, "スレッドを削除しました");
         }, { class: "danger" })));
 
     const field = (id, label, input) => { input.id = id; return h("div", { class: "field" }, h("label", { for: id }, label), input); };
@@ -998,6 +1132,7 @@
 
   async function start() {
     applyTheme();
+    applyView();
     history.scrollRestoration = "manual";
     drawHeader();
     const c = window.SUSHI_CONFIG || {};
