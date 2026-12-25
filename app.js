@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const BOARD = "寿司ちゃんねる";
+  const BOARD = "うちの子ちゃんねる";
   const PAGE = 50;
   const THREAD_COLS = "id,title,description,rules,max_res,res_count,is_pinned,is_locked,is_archived,next_thread_id,created_at,last_post_at";
   const POST_COLS = "id,no,author_id,body,created_at,deleted_at";
@@ -858,7 +858,7 @@
     try {
       const t = await getThread(id);
       const posts = await allPosts(id);
-      const base = `sushi-ch_${id}_${new Date().toISOString().slice(0, 10)}`;
+      const base = `uchinoco-ch_${id}_${new Date().toISOString().slice(0, 10)}`;
       if (kind === "md") await saveFile(base + ".md", asMarkdown(t, posts), "text/markdown");
       else await saveFile(base + ".json", JSON.stringify({ board: BOARD, exported_at: new Date().toISOString(), threads: [asJson(t, posts)] }, null, 2), "application/json");
     } catch (e) { say(explain(e), true); }
