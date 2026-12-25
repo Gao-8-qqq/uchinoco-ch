@@ -370,7 +370,7 @@
         h("div", { class: "tools" },
           h("label", { for: "sort", class: "vh" }, "並べ替え"), select,
           archived ? h("a", { href: "./" }, "一覧へ戻る") : h("a", { href: "?view=archive" }, "過去ログ"),
-          me.role === "admin" && !archived ? h("a", { href: "?view=new" }, "スレッド作成") : null)),
+          !archived ? h("a", { href: "?view=new" }, "スレッド作成") : null)),
       list, empty);
 
     let timer = 0;
@@ -996,8 +996,11 @@
 
   // ---------- 管理 ----------
 
+  // 作成は参加者全員、編集と「上限・次スレ」の指定は管理者だけ
   async function editView(id, from, alive) {
-    if (!adminOnly()) return;
+    const admin = me.role === "admin";
+    if (id && !adminOnly()) return;
+    if (!admin) from = 0;
     const all = await run(db.from("sc_threads").select("id,title").order("id", { ascending: false }));
     const t = id ? await getThread(id) : null;
     const prev = from ? await getThread(from) : null;
@@ -1021,7 +1024,7 @@
         if (!title.value.trim()) { err.textContent = "タイトルを入力してください。"; return; }
         if (!Number.isInteger(m) || m < 1 || m > 10000) { err.textContent = "レス数の上限は1〜10000で入力してください。"; return; }
         submit.disabled = true;
-        const row = { title: title.value.trim(), description: desc.value.trim(), rules: rules.value.trim(), max_res: m, next_thread_id: next.value ? Number(next.value) : null };
+        const row = { title: title.value.trim(), description: desc.value.trim(), rules: rules.value.trim(), ...(admin ? { max_res: m, next_thread_id: next.value ? Number(next.value) : null } : {}) };
         try {
           const saved = await run((t ? db.from("sc_threads").update(row).eq("id", id) : db.from("sc_threads").insert(row)).select("id").single());
           if (prev) await run(db.from("sc_threads").update({ next_thread_id: saved.id }).eq("id", prev.id));
@@ -1034,8 +1037,8 @@
       h("label", { for: "f-title" }, "タイトル"), title,
       h("label", { for: "f-desc" }, "説明"), desc,
       h("label", { for: "f-rules" }, "ルール"), rules,
-      h("label", { for: "f-max" }, "レス数の上限"), max,
-      h("label", { for: "f-next" }, "次スレ"), next,
+      admin ? [h("label", { for: "f-max" }, "レス数の上限"), max,
+        h("label", { for: "f-next" }, "次スレ"), next] : null,
       err,
       h("div", { class: "actions" }, submit, h("a", { href: t ? url({ t: id }) : "./" }, "やめる"))));
   }
