@@ -213,3 +213,6 @@ input[type="color"] { width: 64px; height: 42px; padding: 4px; }
 :root { --mine: #DCE8DF; }
 :root[data-theme="dark"] { --mine: #2F4438; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --mine: #2F4438; } }
+.files.zip { display: block; margin: 0; padding: 0; list-style: none; }
+.files.zip li { padding: 6px 0; color: var(--sub, inherit); overflow-wrap: anywhere; }
+.files.zip .file { display: block; }

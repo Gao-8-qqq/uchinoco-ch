@@ -202,7 +202,7 @@
       else if (t && v === "search") await searchView(t, q, alive);
       else if (t && v === "edit") await editView(t, 0, alive);
       else if (t) await threadView(t, Number(q.get("r")) || 0, alive);
-      else if (v === "file") await fileView(Number(q.get("f")) || 0, alive);
+      else if (v === "file") await fileView(Number(q.get("f")) || 0, Number(q.get("n")) || 0, alive);
       else if (v === "new") await editView(0, Number(q.get("from")) || 0, alive);
       else if (v === "admin") await adminView(alive);
       else if (v === "settings") settingsView();
@@ -884,13 +884,14 @@
     if (!files || !files.length) return null;
     return h("ul", { class: "files", "aria-label": "添付ファイル" }, files.map((f) => {
       const image = f.mime.startsWith("image/");
-      if (isText(f)) return h("li", {}, h("a", { href: url({ view: "file", f: f.id }), class: "file" }, `${f.name}（${sizeText(f.size)}）`));
+      if (isText(f) || isZip(f)) return h("li", {}, h("a", { href: url({ view: "file", f: f.id }), class: "file" }, `${f.name}（${sizeText(f.size)}）`));
       return h("li", {}, h("a", { "data-path": f.path, target: "_blank", rel: "noopener noreferrer", class: image ? "image" : "file" },
         image ? h("img", { "data-path": f.path, alt: `添付画像：${f.name}`, loading: "lazy" }) : `${f.name}（${sizeText(f.size)}）`));
     }));
   }
   // テキストはブラウザに直接開かせると文字コードを間違えて化けるので、掲示板の中で読んで表示する
   const isText = (f) => ["txt", "md", "csv", "json"].includes(extOf(f.name));
+  const isZip = (f) => extOf(f.name) === "zip";
   function decodeText(buf) {
     const b = new Uint8Array(buf);
     const as = (code) => new TextDecoder(code, { fatal: true }).decode(b);
@@ -899,24 +900,93 @@
     for (const code of ["utf-8", "euc-jp", "shift_jis"]) { try { return as(code); } catch { /* 次の文字コードを試す */ } }
     return new TextDecoder().decode(b);
   }
-  async function fileView(id, alive) {
+  // ZIPの目次だけを読む。中身は、開いた一つだけを取り出す
+  const ZIP_MAX = 10 * 1024 * 1024;
+  function zipList(buf) {
+    const d = new DataView(buf), b = new Uint8Array(buf);
+    let e = b.length - 22;
+    while (e >= 0 && e > b.length - 65558 && d.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0 || d.getUint32(e, true) !== 0x06054b50) throw new Error("ZIPを読み取れませんでした。");
+    const out = [];
+    for (let i = 0, p = d.getUint32(e + 16, true), n = d.getUint16(e + 10, true); i < n; i++) {
+      if (d.getUint32(p, true) !== 0x02014b50) throw new Error("ZIPを読み取れませんでした。");
+      const nl = d.getUint16(p + 28, true), name = b.slice(p + 46, p + 46 + nl);
+      const z = { name: decodeText(name), flags: d.getUint16(p + 8, true), method: d.getUint16(p + 10, true), packed: d.getUint32(p + 20, true), size: d.getUint32(p + 24, true), at: d.getUint32(p + 42, true) };
+      p += 46 + nl + d.getUint16(p + 30, true) + d.getUint16(p + 32, true);
+      if (!z.name.endsWith("/") && !/(^|\/)(__MACOSX\/|\._|\.DS_Store$)/.test(z.name)) out.push(z);
+    }
+    return out;
+  }
+  async function zipRead(buf, z) {
+    if (z.flags & 1) throw new Error("パスワード付きのZIPは、ここでは開けません。");
+    if (z.size > ZIP_MAX) throw new Error("大きすぎるため、ここでは開けません。");
+    const d = new DataView(buf);
+    if (d.getUint32(z.at, true) !== 0x04034b50) throw new Error("ZIPを読み取れませんでした。");
+    const s = z.at + 30 + d.getUint16(z.at + 26, true) + d.getUint16(z.at + 28, true), raw = buf.slice(s, s + z.packed);
+    if (z.method === 0) return raw;
+    if (z.method !== 8 || !window.DecompressionStream) throw new Error("この形式のZIPは、ここでは開けません。");
+    // 目次の大きさは信用せず、取り出しながら上限で止める
+    const r = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader(), parts = [];
+    for (let total = 0; ;) {
+      const { done, value } = await r.read();
+      if (done) return new Blob(parts).arrayBuffer();
+      if ((total += value.length) > ZIP_MAX) { r.cancel(); throw new Error("大きすぎるため、ここでは開けません。"); }
+      parts.push(value);
+    }
+  }
+  const saveBlob = (blob, name) => {
+    const u = URL.createObjectURL(blob);
+    const a = h("a", { href: u, download: name }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
+  };
+
+  async function fileView(id, n, alive) {
     const f = id ? await run(db.from("sc_files").select("id,path,name,size,post:sc_posts(thread_id,no)").eq("id", id).maybeSingle()) : null;
     if (!alive()) return;
-    if (!f || !f.post || !isText(f)) return notFound("このファイルは開けません。");
-    const content = decodeText(await (await run(db.storage.from(BUCKET).download(f.path))).arrayBuffer());
+    if (!f || !f.post || !(isText(f) || isZip(f))) return notFound("このファイルは開けません。");
+    const buf = await (await run(db.storage.from(BUCKET).download(f.path))).arrayBuffer();
     if (!alive()) return;
-    const save = () => {
-      // 端末のアプリでも化けないよう、UTF-8の目印をつけて保存する
-      const mark = ["txt", "csv"].includes(extOf(f.name)) ? "\uFEFF" : "";
-      const u = URL.createObjectURL(new Blob([mark + content], { type: "text/plain;charset=utf-8" }));
-      const a = h("a", { href: u, download: f.name }); document.body.append(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(u), 60000);
-    };
+    const back = h("a", { href: resUrl(f.post.thread_id, f.post.no) }, `レス${f.post.no}へ戻る`);
+    if (!isZip(f)) return textPage(f.name, decodeText(buf), [back]);
+    let list, content;
+    try {
+      list = zipList(buf);
+      if (n) {
+        if (!list[n - 1] || !isText(list[n - 1])) return notFound("このファイルは開けません。");
+        content = decodeText(await zipRead(buf, list[n - 1]));
+      }
+    } catch (err) {
+      if (!alive()) return;
+      return show(f.name, h("div", { class: "thread-head" }, h("p", { class: "crumb" }, back), h("h1", {}, f.name),
+        h("p", { class: "sub" }, err instanceof RangeError ? "ZIPを読み取れませんでした。" : err.message),
+        h("p", { class: "links" }, button("ZIPを保存", () => saveBlob(new Blob([buf]), f.name)))));
+    }
+    if (!alive()) return;
+    const at = (i) => url({ view: "file", f: f.id, n: i });
+    if (n) {
+      const near = (step) => { for (let i = n - 1 + step; list[i]; i += step) if (isText(list[i])) return i + 1; return 0; };
+      const prev = near(-1), next = near(1);
+      return textPage(list[n - 1].name, content, [h("a", { href: url({ view: "file", f: f.id }) }, `${f.name}の一覧へ戻る`)],
+        [prev ? h("a", { href: at(prev) }, "前のファイル") : null, next ? h("a", { href: at(next) }, "次のファイル") : null]);
+    }
     show(f.name,
       h("div", { class: "thread-head" },
-        h("p", { class: "crumb" }, h("a", { href: resUrl(f.post.thread_id, f.post.no) }, `レス${f.post.no}へ戻る`)),
+        h("p", { class: "crumb" }, back),
         h("h1", {}, f.name),
-        h("p", { class: "links" }, button("全文をコピー", () => copy(content, "コピーしました")), button("保存", save))),
+        h("p", { class: "sub" }, `${list.length}個のファイル`),
+        h("p", { class: "links" }, button("ZIPを保存", () => saveBlob(new Blob([buf]), f.name)))),
+      h("ul", { class: "files zip", "aria-label": "ZIPの中身" }, list.map((z, i) => h("li", {},
+        isText(z) ? h("a", { href: at(i + 1), class: "file" }, `${z.name}（${sizeText(z.size)}）`) : `${z.name}（${sizeText(z.size)}）`))));
+  }
+  function textPage(name, content, crumb, more) {
+    // 端末のアプリでも化けないよう、UTF-8の目印をつけて保存する
+    const mark = ["txt", "csv"].includes(extOf(name)) ? "\uFEFF" : "";
+    show(name,
+      h("div", { class: "thread-head" },
+        h("p", { class: "crumb" }, ...crumb),
+        h("h1", {}, name),
+        h("p", { class: "links" }, ...(more || []), button("全文をコピー", () => copy(content, "コピーしました")),
+          button("保存", () => saveBlob(new Blob([mark + content], { type: "text/plain;charset=utf-8" }), name.split("/").pop())))),
       h("pre", { class: "fulltext", "aria-label": "ファイルの中身" }, content));
   }
   async function removeFiles(paths) {
