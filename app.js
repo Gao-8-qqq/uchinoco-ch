@@ -202,6 +202,7 @@
       else if (t && v === "search") await searchView(t, q, alive);
       else if (t && v === "edit") await editView(t, 0, alive);
       else if (t) await threadView(t, Number(q.get("r")) || 0, alive);
+      else if (v === "file") await fileView(Number(q.get("f")) || 0, alive);
       else if (v === "new") await editView(0, Number(q.get("from")) || 0, alive);
       else if (v === "admin") await adminView(alive);
       else if (v === "settings") settingsView();
@@ -883,9 +884,40 @@
     if (!files || !files.length) return null;
     return h("ul", { class: "files", "aria-label": "添付ファイル" }, files.map((f) => {
       const image = f.mime.startsWith("image/");
+      if (isText(f)) return h("li", {}, h("a", { href: url({ view: "file", f: f.id }), class: "file" }, `${f.name}（${sizeText(f.size)}）`));
       return h("li", {}, h("a", { "data-path": f.path, target: "_blank", rel: "noopener noreferrer", class: image ? "image" : "file" },
         image ? h("img", { "data-path": f.path, alt: `添付画像：${f.name}`, loading: "lazy" }) : `${f.name}（${sizeText(f.size)}）`));
     }));
+  }
+  // テキストはブラウザに直接開かせると文字コードを間違えて化けるので、掲示板の中で読んで表示する
+  const isText = (f) => ["txt", "md", "csv", "json"].includes(extOf(f.name));
+  function decodeText(buf) {
+    const b = new Uint8Array(buf);
+    const as = (code) => new TextDecoder(code, { fatal: true }).decode(b);
+    if (b[0] === 0xFF && b[1] === 0xFE) return as("utf-16le");
+    if (b[0] === 0xFE && b[1] === 0xFF) return as("utf-16be");
+    for (const code of ["utf-8", "euc-jp", "shift_jis"]) { try { return as(code); } catch { /* 次の文字コードを試す */ } }
+    return new TextDecoder().decode(b);
+  }
+  async function fileView(id, alive) {
+    const f = id ? await run(db.from("sc_files").select("id,path,name,size,post:sc_posts(thread_id,no)").eq("id", id).maybeSingle()) : null;
+    if (!alive()) return;
+    if (!f || !f.post || !isText(f)) return notFound("このファイルは開けません。");
+    const content = decodeText(await (await run(db.storage.from(BUCKET).download(f.path))).arrayBuffer());
+    if (!alive()) return;
+    const save = () => {
+      // 端末のアプリでも化けないよう、UTF-8の目印をつけて保存する
+      const mark = ["txt", "csv"].includes(extOf(f.name)) ? "\uFEFF" : "";
+      const u = URL.createObjectURL(new Blob([mark + content], { type: "text/plain;charset=utf-8" }));
+      const a = h("a", { href: u, download: f.name }); document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 60000);
+    };
+    show(f.name,
+      h("div", { class: "thread-head" },
+        h("p", { class: "crumb" }, h("a", { href: resUrl(f.post.thread_id, f.post.no) }, `レス${f.post.no}へ戻る`)),
+        h("h1", {}, f.name),
+        h("p", { class: "links" }, button("全文をコピー", () => copy(content, "コピーしました")), button("保存", save))),
+      h("pre", { class: "fulltext", "aria-label": "ファイルの中身" }, content));
   }
   async function removeFiles(paths) {
     for (let i = 0; i < paths.length; i += 100) await db.storage.from(BUCKET).remove(paths.slice(i, i + 100));
