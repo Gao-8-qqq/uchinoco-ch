@@ -915,7 +915,7 @@
       p += 46 + nl + d.getUint16(p + 30, true) + d.getUint16(p + 32, true);
       if (!z.name.endsWith("/") && !/(^|\/)(__MACOSX\/|\._|\.DS_Store$)/.test(z.name)) out.push(z);
     }
-    return out;
+    return out.sort((x, y) => x.name.localeCompare(y.name, "ja", { numeric: true })); // 「次のファイル」が話の順になるように
   }
   async function zipRead(buf, z) {
     if (z.flags & 1) throw new Error("パスワード付きのZIPは、ここでは開けません。");
