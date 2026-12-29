@@ -72,6 +72,15 @@ main { max-width: 800px; margin: 0 auto; padding-bottom: calc(var(--dock) + var(
 .tools select { padding: 5px 6px; font-size: 14px; }
 .tools a { padding: 6px 0; }
 
+/* カテゴリ */
+.cats { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 var(--side) 12px; font-size: 14px; }
+.cats a { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); color: var(--text); white-space: nowrap; }
+.cats a[aria-current="page"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.cats .unread { font-size: 12px; }
+.cats a[aria-current="page"] .unread { color: inherit; }
+.pick { display: inline-flex; align-items: center; gap: 6px; }
+.pick select { padding: 4px 6px; font-size: 14px; max-width: 190px; }
+
 /* 一覧 */
 .threads, .members, .posts { background: var(--surface); border-block: 1px solid var(--border); }
 .threads:empty, .posts:empty { display: none; }
@@ -139,6 +148,7 @@ mark { background: color-mix(in srgb, var(--accent) 24%, transparent); color: in
 .keyboard .composer.tall textarea { height: 30vh; }
 .composer-tools { display: flex; align-items: center; gap: 4px; }
 .composer-tools button:not(.primary) { min-height: 40px; padding: 0 10px; font-size: 14px; }
+.composer-tools button, .composer-tools .attach { white-space: nowrap; }
 .composer-tools button:first-child { margin-left: -10px; }
 .composer-tools .primary { margin-left: auto; }
 .pills { position: absolute; right: var(--side); bottom: calc(100% + 10px); display: flex; gap: 8px; }
@@ -185,6 +195,19 @@ input[type="color"] { width: 64px; height: 42px; padding: 4px; }
 .files .image { display: block; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; background: var(--bg); }
 .files img { display: block; max-width: min(100%, 340px); max-height: 340px; min-width: 60px; min-height: 60px; }
 .files .file { display: inline-block; border: 1px solid var(--border); border-radius: 4px; padding: 7px 11px; font-size: 14px; }
+.files .video { width: min(100%, 420px); font-size: 14px; }
+.files video { display: block; width: 100%; max-height: 60vh; background: #000; border-radius: 4px; margin-bottom: 4px; }
+.files .video a { overflow-wrap: anywhere; }
+.video-note { font-size: 13px; color: var(--sub); margin: 0 0 4px; }
+.mic[aria-pressed="true"] { font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
+.mic { min-width: 62px; }
+@media (max-width: 365px) {
+  .composer-tools { gap: 0; }
+  .composer-tools button:not(.primary), .composer-tools .attach { padding: 0 4px; font-size: 13px; }
+  .composer-tools button:first-child { margin-left: -4px; }
+  .composer-tools button.primary { padding: 0 12px; }
+  .mic { min-width: 48px; }
+}
 .picked:empty { display: none; }
 .picked { font-size: 13px; max-height: 20vh; overflow-y: auto; }
 .picked li { display: flex; justify-content: space-between; gap: 12px; align-items: center; }

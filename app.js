@@ -3,16 +3,21 @@
 
   const BOARD = "うちの子ちゃんねる";
   const PAGE = 50;
-  const THREAD_COLS = "id,title,description,rules,max_res,res_count,is_pinned,is_locked,is_archived,next_thread_id,created_at,last_post_at";
+  const THREAD_COLS = "id,title,category,description,rules,max_res,res_count,is_pinned,is_locked,is_archived,next_thread_id,created_at,last_post_at";
   const POST_COLS = "id,no,author_id,body,created_at,deleted_at,files:sc_files(id,path,name,mime,size)";
+  // 並び順もこの通り。ここにない名前は、管理者がスレッド編集で足したもの（後ろに並ぶ）
+  const CATEGORIES = ["雑談・趣味", "創作", "夢小説", "制作・開発", "SNS・宣伝", "運営"];
+  const NO_CATEGORY = "未分類";
   const BUCKET = "sc-files";
   const MAX_FILES = 4;
-  const MAX_SIZE = 10 * 1024 * 1024;
+  const MAX_SIZE = 20 * 1024 * 1024;
+  const MAX_VIDEO = 50 * 1024 * 1024;   // Supabase無料プランで1つに置ける上限
   const TYPES = {
     jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", pdf: "application/pdf",
     txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", zip: "application/zip",
     docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", webm: "video/webm",
   };
 
   const $main = document.getElementById("main");
@@ -203,10 +208,10 @@
       else if (t && v === "edit") await editView(t, 0, alive);
       else if (t) await threadView(t, Number(q.get("r")) || 0, alive);
       else if (v === "file") await fileView(Number(q.get("f")) || 0, Number(q.get("n")) || 0, alive);
-      else if (v === "new") await editView(0, Number(q.get("from")) || 0, alive);
+      else if (v === "new") await editView(0, Number(q.get("from")) || 0, alive, q.get("c") || "");
       else if (v === "admin") await adminView(alive);
       else if (v === "settings") settingsView();
-      else await listView(v === "archive", alive);
+      else await listView(v === "archive", q.get("c") || "", alive);
       if (alive() && typeof y === "number") scrollTo(0, y);
       else if (alive() && !(t && !v)) scrollTo(0, 0);
     } catch (error) {
@@ -336,7 +341,34 @@
     unread: ["未読が多い順", (a, b) => b.unread_count - a.unread_count],
   };
 
-  async function listView(archived, alive) {
+  const categoryOf = (t) => t.category || NO_CATEGORY;
+  function sortCategories(names) {
+    const rank = (n) => n === NO_CATEGORY ? 999 : CATEGORIES.indexOf(n) < 0 ? 998 : CATEGORIES.indexOf(n);
+    return [...new Set(names)].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, "ja"));
+  }
+  // カテゴリの選択欄。管理者だけ、新しいカテゴリを作れる
+  function categorySelect(id, now, used, onpick) {
+    const fill = (value) => s.replaceChildren(
+      ...(value ? [] : [h("option", { value: "", selected: true }, "選んでください")]),
+      ...sortCategories([...CATEGORIES, ...used.filter(Boolean), ...(value ? [value] : [])]).map((c) => h("option", { value: c, selected: c === value }, c)),
+      ...(me.role === "admin" ? [h("option", { value: "+" }, "＋ 新しいカテゴリを作る")] : []));
+    let last = now;
+    const s = h("select", { id, on: { change: () => {
+      if (s.value === "+") {
+        const name = (prompt("新しいカテゴリの名前（20文字まで）") || "").trim().slice(0, 20);
+        fill(name && name !== NO_CATEGORY ? name : last);
+        if (!name || name === NO_CATEGORY) return;
+      }
+      last = s.value;
+      if (onpick) onpick(s.value);
+    } } });
+    fill(now);
+    return s;
+  }
+
+  async function listView(archived, category, alive) {
+    const tabs = h("nav", { class: "cats", "aria-label": "カテゴリ" });
+    const here = (c) => url({ view: archived ? "archive" : "", c });
     const list = h("ul", { class: "threads" });
     const empty = h("p", { class: "notice", hidden: true }, archived ? "過去ログはまだありません。" : "スレッドはまだありません。");
     let sort = store.get("sc-sort");
@@ -344,19 +376,28 @@
     let rows = [];
 
     const draw = () => {
-      const sorted = [...rows].sort((a, b) => (b.is_pinned - a.is_pinned) || SORTS[sort][1](a, b) || b.id - a.id);
+      const names = sortCategories(rows.map(categoryOf));
+      if (category && !names.includes(category)) names.push(category);
+      const tab = (c, list) => {
+        const unread = list.reduce((n, t) => n + t.unread_count, 0);
+        return h("a", { href: here(c), "aria-current": c === category ? "page" : null }, `${c || "すべて"} ${list.length}`, unread ? h("strong", { class: "unread" }, `未読${unread}`) : null);
+      };
+      tabs.replaceChildren(tab("", rows), ...names.map((c) => tab(c, rows.filter((t) => categoryOf(t) === c))));
+      const shown = category ? rows.filter((t) => categoryOf(t) === category) : rows;
+      const sorted = [...shown].sort((a, b) => (b.is_pinned - a.is_pinned) || SORTS[sort][1](a, b) || b.id - a.id);
       list.replaceChildren(...sorted.map((t) => h("li", {},
         h("a", { class: "thread-title", href: url({ t: t.id }) }, t.title),
         h("p", { class: "thread-meta" },
           t.unread_count ? h("strong", { class: "unread" }, `未読${t.unread_count}`) : null,
           h("span", {}, `${t.res_count}レス`),
+          category ? null : h("span", {}, categoryOf(t)),
           t.is_pinned ? h("span", { class: "flag" }, icon("pin"), "ピン留め") : null,
           t.is_locked ? h("span", { class: "flag" }, icon("lock"), "ロック中") : null,
           t.res_count >= t.max_res ? h("span", {}, "上限到達") : null),
         h("p", { class: "thread-last" },
           t.last_post_by ? h("span", { class: "by" }, h("span", { class: "vh" }, "最新："), ...author(t.last_post_by)) : h("span", {}, "書き込みなし"),
           time(t.last_post_at)))));
-      empty.hidden = rows.length > 0;
+      empty.hidden = shown.length > 0;
     };
     const load = async () => { rows = await run(db.rpc("sc_list_threads", { p_archived: archived })); };
     await load();
@@ -367,12 +408,12 @@
       Object.entries(SORTS).map(([k, [label]]) => h("option", { value: k, selected: k === sort }, label)));
     show(archived ? "過去ログ" : "",
       h("div", { class: "page-head" },
-        h("h1", {}, archived ? "過去ログ" : "スレッド一覧"),
+        h("h1", {}, archived ? "過去ログ" : "スレッド一覧", category ? h("span", { class: "vh" }, `：${category}`) : null),
         h("div", { class: "tools" },
           h("label", { for: "sort", class: "vh" }, "並べ替え"), select,
           archived ? h("a", { href: "./" }, "一覧へ戻る") : h("a", { href: "?view=archive" }, "過去ログ"),
-          !archived ? h("a", { href: "?view=new" }, "スレッド作成") : null)),
-      list, empty);
+          !archived ? h("a", { href: url({ view: "new", c: category === NO_CATEGORY ? "" : category }) }, "スレッド作成") : null)),
+      tabs, list, empty);
 
     let timer = 0;
     const later = () => { clearTimeout(timer); timer = setTimeout(refresh, 300); };
@@ -654,7 +695,7 @@
 
     show(thread.title,
       h("div", { class: "thread-head" },
-        h("p", { class: "crumb" }, h("a", { href: thread.is_archived ? "?view=archive" : "./" }, thread.is_archived ? "過去ログ" : "スレッド一覧")),
+        h("p", { class: "crumb" }, h("a", { href: thread.is_archived ? "?view=archive" : "./" }, thread.is_archived ? "過去ログ" : "スレッド一覧"), " ／ ", h("a", { href: url({ view: thread.is_archived ? "archive" : "", c: categoryOf(thread) }) }, categoryOf(thread))),
         h("h1", {}, thread.title),
         $meta,
         thread.description ? h("p", { class: "description" }, thread.description) : null,
@@ -741,7 +782,7 @@
         try { files.push(await prepare(file)); draft.cid = newId(); drawPicked(); } catch (e) { err.textContent = explain(e); }
       }
     };
-    const input = h("input", { type: "file", id: "attach", class: "offscreen", multiple: true, accept: "image/jpeg,image/png,image/gif,image/webp,.pdf,.txt,.md,.csv,.json,.zip,.docx,.xlsx", "aria-label": "ファイルを添付",
+    const input = h("input", { type: "file", id: "attach", class: "offscreen", multiple: true, accept: "image/jpeg,image/png,image/gif,image/webp,video/mp4,video/quicktime,video/webm,.mp4,.m4v,.mov,.webm,.pdf,.txt,.md,.csv,.json,.zip,.docx,.xlsx", "aria-label": "ファイルを添付",
       on: { change: async () => { const l = [...input.files]; input.value = ""; await pick(l); } } });
     text.addEventListener("paste", (e) => { const l = [...((e.clipboardData && e.clipboardData.files) || [])]; if (l.length) { e.preventDefault(); pick(l); } });
     const news = button("", () => ctx.toLatest(), { class: "pill", hidden: true });
@@ -753,12 +794,45 @@
     const fit = () => { text.style.height = "auto"; if (!form.classList.contains("tall")) text.style.height = Math.min(text.scrollHeight + 2, innerHeight * 0.34) + "px"; else text.style.height = ""; };
     // 内容が変わったら別の投稿。同じ内容の再送なら同じIDのままなので二重にならない
     const changed = () => { draft = { body: text.value, cid: newId() }; save(); fit(); };
-    text.addEventListener("input", () => { err.textContent = ""; changed(); });
+    text.addEventListener("input", () => { stopVoice(); err.textContent = ""; changed(); });
     text.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } });
+
+    // 音声入力：話した言葉を、カーソルの位置に文字で入れる。投稿は自分で押す
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let voice = null;
+    const stopVoice = () => { if (!voice) return; const v = voice; voice = null; clearTimeout(v.timer); try { v.rec.abort(); } catch { /* 始まる前 */ } mic.textContent = "音声"; mic.setAttribute("aria-pressed", "false"); };
+    const noVoice = (m) => { stopVoice(); err.textContent = m + "キーボードのマイクのボタンなら、ここでも音声で入力できます。"; };
+    const mic = button("音声", () => {
+      if (voice) return stopVoice();
+      if (sending) return;
+      err.textContent = "";
+      const rec = new Speech(), at = text.selectionStart, before = text.value.slice(0, at), after = text.value.slice(text.selectionEnd);
+      const v = voice = { rec, timer: setTimeout(() => { if (voice === v) noVoice("音声入力を始められませんでした。"); }, 8000) };
+      rec.lang = "ja-JP"; rec.interimResults = true;
+      rec.continuous = !/Android/.test(navigator.userAgent);   // Androidは続けて聞くと同じ言葉が重なるため、一息ずつ
+      rec.onstart = () => { if (voice === v) { clearTimeout(v.timer); say("音声入力を始めました"); } };
+      rec.onresult = (e) => {
+        if (voice !== v) return;
+        clearTimeout(v.timer);
+        const said = [...e.results].map((x) => x[0].transcript).join("");
+        text.value = before + said + after; changed();
+        text.setSelectionRange(before.length + said.length, before.length + said.length); text.scrollTop = text.scrollHeight;
+      };
+      rec.onerror = (e) => {
+        if (voice !== v || e.error === "aborted") return;
+        if (e.error === "no-speech") { stopVoice(); err.textContent = "声が聞き取れませんでした。もう一度「音声」を押してください。"; }
+        else if (e.error === "not-allowed") noVoice("マイクが許可されていません。");
+        else noVoice("この開き方では音声入力を使えません。");
+      };
+      rec.onend = () => { if (voice === v) stopVoice(); };
+      mic.textContent = "止める"; mic.setAttribute("aria-pressed", "true");
+      try { rec.start(); } catch { noVoice("音声入力を始められませんでした。"); }
+    }, { class: "mic", "aria-label": "音声入力", "aria-pressed": "false" });
 
     const form = h("form", { class: "composer", "aria-label": "投稿欄", novalidate: true, on: { submit: async (e) => {
       e.preventDefault();
       if (sending) return;
+      stopVoice();
       err.textContent = "";
       if (!text.value.trim() && !files.length) { err.textContent = "本文を入力してください。"; text.focus(); return; }
       if (text.value !== draft.body) changed();   // 自動入力などで input が届かなかった場合
@@ -792,7 +866,7 @@
         const q = v.slice(a, b).split("\n").map((l) => "> " + l).join("\n");
         text.setRangeText(q, a, b, "end"); changed(); text.focus();
       }, { "aria-label": "選択した行を引用にする" }),
-      expand, h("label", { for: "attach", class: "attach" }, "ファイル"), input, submit));
+      expand, h("label", { for: "attach", class: "attach" }, "ファイル"), input, Speech ? mic : null, submit));
 
     const nav = h("nav", { class: "jumps", "aria-label": "スレッド内の移動" },
       ctx.unread ? button("未読へ", () => ctx.jump(ctx.unread, 0)) : null,
@@ -818,7 +892,7 @@
       },
       news(n) { news.hidden = !n; news.textContent = n ? `新着${n}件を見る` : ""; if (n) say(`新着レスが${n}件あります`); },
       back(no) { backTo = no; back.hidden = !no; back.textContent = no ? `>>${no}へ戻る` : ""; },
-      destroy() { ro.disconnect(); },
+      destroy() { stopVoice(); ro.disconnect(); },
     };
     const ro = new ResizeObserver(() => document.documentElement.style.setProperty("--dock", node.offsetHeight + "px"));
     ro.observe(node);
@@ -862,10 +936,49 @@
       throw new Error(`「${file.name}」を写真として読み込めませんでした。`);
     }
     const mime = TYPES[ext];
-    if (!mime) throw new Error(`「${file.name}」は添付できない種類です。画像・PDF・テキスト・Word・Excel・ZIPが使えます。`);
-    if (file.size > MAX_SIZE) throw new Error(`「${file.name}」は大きすぎます（10MBまで）。`);
+    if (!mime) throw new Error(`「${file.name}」は添付できない種類です。画像・動画・PDF・テキスト・Word・Excel・ZIPが使えます。`);
+    const video = mime.startsWith("video/"), limit = video ? MAX_VIDEO : MAX_SIZE;
+    if (file.size > limit) throw new Error(`「${file.name}」は大きすぎます（${sizeText(file.size)}）。${video ? "動画は50MB" : "ファイルは20MB"}までです。`);
     if (!file.size) throw new Error(`「${file.name}」は空のファイルです。`);
-    return { blob: file, name: file.name, mime, ext };
+    return { blob: video && ext !== "webm" ? await hidePlace(file) : file, name: file.name, mime, ext };
+  }
+
+  // 動画（mp4・mov）に入っている撮影場所や機種名を消す。
+  // 目次の中の情報欄を同じ大きさのまま「空き」に変えるので、映像と音には触らない
+  async function hidePlace(file) {
+    const str = (v, p) => String.fromCharCode(v.getUint8(p), v.getUint8(p + 1), v.getUint8(p + 2), v.getUint8(p + 3));
+    const boxes = (v, p, end, fn) => {
+      while (p + 8 <= end) {
+        let size = v.getUint32(p), head = 8;
+        if (size === 1 && p + 16 <= end) { size = Number(v.getBigUint64(p + 8)); head = 16; }
+        if (size === 0) size = end - p;
+        if (size < head || p + size > end) return;
+        fn(str(v, p + 4), p, p + head, p + size);
+        p += size;
+      }
+    };
+    const clean = (v, from, to) => boxes(v, from, to, (type, at, body, end) => {
+      if (type === "udta" || type === "meta") { for (let i = body; i < end; i++) v.setUint8(i, 0); [102, 114, 101, 101].forEach((c, i) => v.setUint8(at + 4 + i, c)); }
+      else if (type === "trak") clean(v, body, end);
+    });
+    const parts = [];
+    for (let p = 0; p < file.size;) {
+      const v = new DataView(await file.slice(p, p + 16).arrayBuffer());
+      if (v.byteLength < 8) { parts.push(file.slice(p)); break; }
+      let size = v.getUint32(0);
+      if (size === 1 && v.byteLength === 16) size = Number(v.getBigUint64(8));
+      if (size === 0) size = file.size - p;
+      if (size < 8 || p + size > file.size) throw new Error(`「${file.name}」を動画として読み込めませんでした。`);
+      const type = str(v, 4);
+      if (["moov", "meta", "udta", "uuid"].includes(type)) {
+        const box = new DataView(await file.slice(p, p + size).arrayBuffer());
+        if (type === "moov") clean(box, v.getUint32(0) === 1 ? 16 : 8, size);
+        else { for (let i = v.getUint32(0) === 1 ? 16 : 8; i < size; i++) box.setUint8(i, 0); [102, 114, 101, 101].forEach((c, i) => box.setUint8(4 + i, c)); }
+        parts.push(box.buffer);
+      } else parts.push(file.slice(p, p + size));
+      p += size;
+    }
+    return new Blob(parts, { type: file.type });
   }
 
   // 期限つきのURLを発行して、画像とリンクに入れる
@@ -876,7 +989,12 @@
     for (let i = 0; i < paths.length; i += 100) {
       const { data } = await db.storage.from(BUCKET).createSignedUrls(paths.slice(i, i + 100), 3600);
       const map = new Map((data || []).map((d) => [d.path, d.signedUrl]));
-      for (const e of els) { const u = map.get(e.dataset.path); if (u) e.tagName === "IMG" ? (e.src = u) : (e.href = u); }
+      for (const e of els) { const u = map.get(e.dataset.path); 
+        if (!u) continue;
+        if (e.tagName === "IMG") e.src = u;
+        else if (e.tagName !== "VIDEO") e.href = u;
+        else if (e.paused && !e.currentTime) e.src = u + "#t=0.001";   // 見ている途中の動画は差し替えない。#tは最初のコマを出すため
+      }
     }
   }
 
@@ -884,6 +1002,11 @@
     if (!files || !files.length) return null;
     return h("ul", { class: "files", "aria-label": "添付ファイル" }, files.map((f) => {
       const image = f.mime.startsWith("image/");
+      if (f.mime.startsWith("video/")) {
+        const link = h("a", { "data-path": f.path, target: "_blank", rel: "noopener noreferrer" }, `${f.name}（${sizeText(f.size)}）`);
+        const note = h("p", { class: "video-note", hidden: true }, "この端末では、ここで再生できない動画です。下の名前から開いてください。");
+        return h("li", { class: "video" }, h("video", { "data-path": f.path, controls: true, playsinline: "", preload: "metadata", "aria-label": `添付動画：${f.name}`, on: { error: () => { note.hidden = false; }, loadedmetadata: () => { note.hidden = true; } } }), note, link);
+      }
       if (isText(f) || isZip(f)) return h("li", {}, h("a", { href: url({ view: "file", f: f.id }), class: "file" }, `${f.name}（${sizeText(f.size)}）`));
       return h("li", {}, h("a", { "data-path": f.path, target: "_blank", rel: "noopener noreferrer", class: image ? "image" : "file" },
         image ? h("img", { "data-path": f.path, alt: `添付画像：${f.name}`, loading: "lazy" }) : `${f.name}（${sizeText(f.size)}）`));
@@ -1099,11 +1222,11 @@
   // ---------- 管理 ----------
 
   // 作成は参加者全員、編集と「上限・次スレ」の指定は管理者だけ
-  async function editView(id, from, alive) {
+  async function editView(id, from, alive, category) {
     const admin = me.role === "admin";
     if (id && !adminOnly()) return;
     if (!admin) from = 0;
-    const all = await run(db.from("sc_threads").select("id,title").order("id", { ascending: false }));
+    const all = await run(db.from("sc_threads").select("id,title,category").order("id", { ascending: false }));
     const t = id ? await getThread(id) : null;
     const prev = from ? await getThread(from) : null;
     if (!alive()) return;
@@ -1111,6 +1234,7 @@
     const init = t || { title: prev ? nextTitle(prev.title) : "", description: prev ? prev.description : "", rules: prev ? prev.rules : "", max_res: prev ? prev.max_res : 1000 };
 
     const title = h("input", { id: "f-title", maxlength: "120", required: true, value: init.title });
+    const cat = categorySelect("f-cat", t ? t.category : prev ? prev.category : category || "", all.map((x) => x.category));
     const desc = h("textarea", { id: "f-desc", rows: "3", maxlength: "2000" }); desc.value = init.description;
     const rules = h("textarea", { id: "f-rules", rows: "5", maxlength: "4000" }); rules.value = init.rules;
     const max = h("input", { id: "f-max", type: "number", inputmode: "numeric", min: "1", max: "10000", value: String(init.max_res) });
@@ -1124,9 +1248,10 @@
         err.textContent = "";
         const m = Number(max.value);
         if (!title.value.trim()) { err.textContent = "タイトルを入力してください。"; return; }
+        if (!cat.value) { err.textContent = "カテゴリを選んでください。"; cat.focus(); return; }
         if (!Number.isInteger(m) || m < 1 || m > 10000) { err.textContent = "レス数の上限は1〜10000で入力してください。"; return; }
         submit.disabled = true;
-        const row = { title: title.value.trim(), description: desc.value.trim(), rules: rules.value.trim(), ...(admin ? { max_res: m, next_thread_id: next.value ? Number(next.value) : null } : {}) };
+        const row = { title: title.value.trim(), category: cat.value, description: desc.value.trim(), rules: rules.value.trim(), ...(admin ? { max_res: m, next_thread_id: next.value ? Number(next.value) : null } : {}) };
         try {
           const saved = await run((t ? db.from("sc_threads").update(row).eq("id", id) : db.from("sc_threads").insert(row)).select("id").single());
           if (prev) await run(db.from("sc_threads").update({ next_thread_id: saved.id }).eq("id", prev.id));
@@ -1137,6 +1262,7 @@
       h("h1", {}, t ? "スレッド編集" : "スレッド作成"),
       prev ? h("p", { class: "sub" }, `「${prev.title}」の次スレとしてリンクします。`) : null,
       h("label", { for: "f-title" }, "タイトル"), title,
+      h("label", { for: "f-cat" }, "カテゴリ"), cat,
       h("label", { for: "f-desc" }, "説明"), desc,
       h("label", { for: "f-rules" }, "ルール"), rules,
       admin ? [h("label", { for: "f-max" }, "レス数の上限"), max,
@@ -1162,6 +1288,7 @@
       h("p", { class: "sub" }, [`${t.res_count}/${t.max_res}レス`, t.is_pinned && "ピン留め中", t.is_locked && "ロック中", t.is_archived && "過去ログ"].filter(Boolean).join("　")),
       h("div", { class: "row-actions", role: "group", "aria-label": `${t.title}の操作` },
         h("a", { href: url({ t: t.id, view: "edit" }) }, "編集"),
+        h("label", { class: "pick" }, "カテゴリ", categorySelect("cat-" + t.id, t.category, threads.map((x) => x.category), (c) => update(t, { category: c }, `「${c}」に移しました`))),
         button(t.is_pinned ? "ピン留めを外す" : "ピン留めする", () => update(t, { is_pinned: !t.is_pinned }, t.is_pinned ? "ピン留めを外しました" : "ピン留めしました")),
         button(t.is_locked ? "ロックを解除する" : "ロックする", () => update(t, { is_locked: !t.is_locked }, t.is_locked ? "ロックを解除しました" : "ロックしました")),
         button(t.is_archived ? "過去ログから戻す" : "過去ログへ移す", () => update(t, { is_archived: !t.is_archived }, t.is_archived ? "一覧に戻しました" : "過去ログへ移しました")),
